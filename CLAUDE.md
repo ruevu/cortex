@@ -38,8 +38,9 @@ back empty: `search_graph`/`trace_path`/`get_code_snippet` → `search_code`
 absent: the graph holds named definitions, and a shape it carries no node
 for reads exactly like one that does not exist, so `search_code` is the
 next call. Fall back to `Grep`/`Glob`/`Read` only when the target is a
-non-code file (config, JSON, Markdown, log) or you need a regex feature
-`search_code` doesn't support.
+non-code file (config, JSON, Markdown, log), code Cortex never indexed
+(`node_modules`, build output, anything gitignored — `search_code` cannot
+reach it either), or you need a regex feature `search_code` doesn't support.
 
 An empty result is **not** a staleness signal — staleness has its own, the
 `⚠ cortex freshness` line (see below). With no such line the graph considers
@@ -57,6 +58,12 @@ re-issue with. Non-code-scoped searches, pipe filters (`ps aux | grep node`),
 and searches whose **target repo** is unindexed pass through — the gate keys
 on the search target, not the cwd, and an unindexed sibling repo triggers a
 detached background `cortex index` for it (opt out: `CORTEX_AUTO_INDEX=0`).
+Inside an indexed repo the gate also judges **each path the search names**:
+one that is gitignored, or under which the graph holds no file (the indexer's
+skip-list, a `.cortexignore`, a hidden tool dir), passes — `node_modules`,
+`out/` and vendored trees are greppable, because neither the graph nor
+`search_code`'s ripgrep walk can see them. A search is denied only when some
+target is indexed code; a path the gate cannot judge counts as indexed.
 The `cortex:grep-ok` token no longer authorizes: it returns `ask`, so **the
 user** approves a raw grep, never the agent itself. Denial text never mentions
 the token — advertising the bypass at the moment of denial is what taught the

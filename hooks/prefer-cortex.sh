@@ -12,6 +12,13 @@
 # and anything on an unindexed repo. The redirect text rides back to the model
 # via permissionDecisionReason, so it sees the right tool and re-issues.
 #
+# "Indexed" is judged per SEARCH TARGET, not per repo: a search is only gated
+# when something it searches is code Cortex actually holds. A gitignored or
+# vendored tree (node_modules, a build output) inside an indexed repo is in
+# neither the graph nor search_code's ripgrep walk — which honors .gitignore —
+# so redirecting there pointed at a tool that cannot answer, and left the
+# user-approved escape as the only retrieval path. See targets_outside_index.
+#
 # Escape hatches (so a genuine code grep is never permanently wedged):
 #   - scope the search to non-code files (a non-code glob / file arg), or
 #   - add the token `cortex:grep-ok` to a Bash grep/rg command. This does NOT
@@ -236,9 +243,9 @@ NONCODE_RE='\.(md|markdown|mdx|txt|rst|json|jsonc|ya?ml|toml|lock|ini|cfg|conf|e
 CODE_RE='\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|h|cc|cpp|hpp|cxx|rb|php|swift|kt|kts|scala|vue|svelte|cs|mm|sh|bash|zsh)([^a-zA-Z0-9]|$)'
 CODE_TYPE_RE='^(ts|tsx|typescript|js|jsx|javascript|py|python|go|rust|rs|java|c|cpp|cxx|ruby|rb|php|swift|kotlin|kt|scala|vue|svelte|cs|csharp)$'
 
-GREP_MSG='This repo is indexed by Cortex. Use search_code(pattern="…") — the same ripgrep search, but each hit is annotated with its enclosing function/class. For a symbol by name use search_graph(name_pattern="…"); for callers/callees use trace_path; to read the code around a hit use get_code_snippet. Grep is fine for NON-code files (configs/docs/JSON) — scope it to those (a non-code glob/path) and it passes.'
+GREP_MSG='This repo is indexed by Cortex. Use search_code(pattern="…") — the same ripgrep search, but each hit is annotated with its enclosing function/class. For a symbol by name use search_graph(name_pattern="…"); for callers/callees use trace_path; to read the code around a hit use get_code_snippet. Grep is fine for NON-code files (configs/docs/JSON) — scope it to those (a non-code glob/path) and it passes. It is also fine for code Cortex never indexed (gitignored or vendored trees such as node_modules, build output): name that path in the search and it passes.'
 
-GLOB_MSG='This repo is indexed by Cortex. To find code by name use search_graph(name_pattern="…"), or get_architecture for structure — not Glob over source files. Glob is fine for non-code files: scope the pattern to those (e.g. **/*.md, **/*.json) and it passes.'
+GLOB_MSG='This repo is indexed by Cortex. To find code by name use search_graph(name_pattern="…"), or get_architecture for structure — not Glob over source files. Glob is fine for non-code files: scope the pattern to those (e.g. **/*.md, **/*.json) and it passes. It is also fine under a tree Cortex never indexed (e.g. node_modules/pkg/**/*.js).'
 
 emit_deny() {
   jq -n --arg r "$1" \
@@ -259,10 +266,264 @@ emit_ask() {
 
 ASK_MSG='cortex:grep-ok present — this needs your approval, not the agent'"'"'s. search_code is the same ripgrep with graph annotation, and covers non-code files too; a raw grep is warranted only for something it genuinely cannot express.'
 
+# --- Targets outside the index -------------------------------------------------
+# The index gate above anchors on a target REPO, which is too coarse inside an
+# indexed checkout: node_modules, a build output and a vendored tree all sit
+# under the indexed root, yet the indexer skipped them (.gitignore, its
+# skip-list, a .cortexignore) and search_code cannot reach them either — it runs
+# ripgrep from the checkout root, and ripgrep honors .gitignore. A denial there
+# redirected to two tools that both come back empty. So before any denial below,
+# the gate asks of every path the search names: did Cortex index it? Only if
+# some target is indexed code does the denial stand.
+#
+# Asked lazily — only on the way to a deny — so a search that passes anyway, and
+# every non-search command, pays nothing. Every "can't tell" resolves toward
+# gating (the old behavior), never toward a silent hole.
+
+# Absolute form of $1, relative to the directory $2. Fails when $1 is relative
+# and the base is unknown (a `cd` the tokenizer could not follow).
+abs_of() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    "~") printf '%s' "$HOME" ;;
+    "~"/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+    *) [ -n "$2" ] || return 1; printf '%s/%s' "$2" "$1" ;;
+  esac
+}
+
+# Symlink-resolved form of an EXISTING absolute path; fails if it doesn't exist.
+# Physical so a workspace link under node_modules (-> ../packages/core) is judged
+# where its code lives, which is the path the graph records.
+phys_path() {
+  local p="$1" d
+  if [ -d "$p" ]; then (CDPATH= cd -- "$p" 2>/dev/null && pwd -P); return; fi
+  [ -e "$p" ] || return 1
+  d="${p%/*}"; [ -n "$d" ] || d=/
+  d="$(CDPATH= cd -- "$d" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s' "${d%/}" "${p##*/}"
+}
+
+# Does the graph DB $1 hold NO file at or under the repo-relative path $2?
+# 0 = provably none. 1 = it does, or we could not tell (no sqlite3, a
+# placeholder or corrupt DB, a schema without `nodes`).
+#
+# `nodes` rows of kind 'file' are the indexed file set (GraphStore's schema; the
+# session banner's "N files" is the same count). The range test is the prefix
+# match `REL/…`, in a form the (kind, file_path) index can serve.
+#
+# The live DB is in WAL mode, and while the MCP server holds it open a fresh
+# index can sit uncheckpointed in db-wal — so read with mode=ro, which sees the
+# WAL. macOS's /usr/bin/sqlite3 refuses mode=ro when no -shm exists, which is
+# exactly when nothing holds the DB open and the WAL has been checkpointed into
+# the main file; immutable=1 reads that file directly, and correctly.
+graph_lacks() {
+  local db="$1" rel="$2" q sql uri out
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  q="${rel//\'/\'\'}"
+  sql="SELECT EXISTS(SELECT 1 FROM nodes WHERE kind='file' AND (file_path='$q' OR (file_path>'$q/' AND file_path<'${q}0')));"
+  # Escape the three characters a file: URI gives meaning to.
+  uri="${db//%/%25}"; uri="${uri//\?/%3f}"; uri="${uri//#/%23}"
+  out="$(sqlite3 -init /dev/null -batch -noheader "file:$uri?mode=ro" "$sql" 2>/dev/null)" \
+    || out="$(sqlite3 -init /dev/null -batch -noheader "file:$uri?mode=ro&immutable=1" "$sql" 2>/dev/null)" \
+    || return 1
+  [ "$out" = "0" ]
+}
+
+# Is the EXISTING absolute path $1 outside what Cortex indexed?
+# 0 = outside (grep is the right tool there), 1 = inside, or unknown.
+outside_index() {
+  local phys root rel db
+  phys="$(phys_path "$1")" || return 1
+  root="$(git_root_of "$phys")"
+  [ -n "$root" ] || return 0                 # in no git repo at all
+  if ! repo_indexed "$root"; then            # a checkout Cortex never indexed
+    maybe_bg_index "$root"
+    return 0
+  fi
+  [ "$phys" != "$root" ] || return 1         # the indexed checkout itself
+  rel="${phys#"$root"/}"
+  [ "$rel" != "$phys" ] || return 1
+  git -C "$root" check-ignore -q -- "$rel" 2>/dev/null && return 0
+  for db in "$root/.cortex/db" "$root/.cortex/graph.db"; do
+    [ -s "$db" ] || continue
+    graph_lacks "$db" "$rel" && return 0
+    return 1
+  done
+  return 1
+}
+
+# Judge one path a search names ($1, relative to $2). A word that is not a real
+# path (a pattern, a `{}`) is no evidence either way: skipped, not counted.
+NAMED=0
+judge() {
+  local abs
+  abs="$(abs_of "$1" "$2")" || return 1
+  [ -e "$abs" ] || return 0
+  NAMED=$((NAMED + 1))
+  outside_index "$abs"
+}
+
+# Shell words, one per line. A line holding just \036 ends a simple command;
+# \036| ends one whose successor reads it through a pipe. Quotes are removed but
+# their content kept as ONE word, so a quoted pattern still occupies the pattern
+# position and a quoted path is still a path. Not a shell parser — a tokenizer
+# for the shapes agents write; anything it misplaces resolves toward gating.
+SHELL_WORDS_AWK='
+function flush() { if (have) { gsub(/\n/, " ", tok); print tok } tok = ""; have = 0 }
+function sep(k) { flush(); print "\036" k }
+{ buf = buf $0 "\n" }
+END {
+  n = length(buf); tok = ""; have = 0; q = ""
+  for (i = 1; i <= n; i++) {
+    c = substr(buf, i, 1); d = substr(buf, i + 1, 1)
+    if (q != "") {
+      if (c == q) q = ""
+      else if (q == "\"" && c == "\\" && (d == "\"" || d == "\\" || d == "$" || d == "`")) { tok = tok d; i++ }
+      else tok = tok c
+      continue
+    }
+    if (c == "\047" || c == "\"") { q = c; have = 1 }
+    else if (c == "\\") { if (d != "\n") { tok = tok d; have = 1 } i++ }
+    else if (c == "#" && !have) { while (i < n && substr(buf, i + 1, 1) != "\n") i++ }
+    else if (c == " " || c == "\t") flush()
+    else if (c == "\n" || c == ";" || c == "(" || c == ")") sep("")
+    else if (c == "|") { if (d == "|") { i++; sep("") } else sep("|") }
+    else if (c == "&") {
+      if (tok ~ /[<>]$/ || d == ">") { tok = tok c; have = 1 }
+      else { if (d == "&") i++; sep("") }
+    }
+    else { tok = tok c; have = 1 }
+  }
+  flush()
+}'
+
+# One simple command: $1 is 1 when its stdin is a pipe, the rest are its words.
+# Follows `cd`, judges `find`'s roots, and judges a search tool's PATH operands
+# — never its pattern. Returns 1 as soon as one target is inside the index.
+EFF_CWD=""
+bash_segment() {
+  local piped="$1" fed=0 tool="" w
+  shift
+  while [ $# -gt 0 ]; do case "$1" in [A-Za-z_]*=*) shift ;; *) break ;; esac; done
+  [ $# -gt 0 ] || return 0
+  case "${1##*/}" in
+    cd)
+      case "${2:-}" in -*) EFF_CWD=""; return 0 ;; esac
+      EFF_CWD="$(phys_path "$(abs_of "${2:-$HOME}" "$EFF_CWD")")" || EFF_CWD=""
+      return 0
+      ;;
+    find)
+      # Roots run from after the leading options to the first predicate. An
+      # -exec'd search runs on find's own results, so the roots ARE its targets.
+      local roots=0
+      shift
+      while [ $# -gt 0 ]; do case "$1" in -H|-L|-P|-E|-X|-d|-s|-x) shift ;; *) break ;; esac; done
+      while [ $# -gt 0 ]; do
+        case "$1" in -*|'('|'!') break ;; esac
+        roots=1
+        judge "$1" "$EFF_CWD" || return 1
+        shift
+      done
+      [ "$roots" = 1 ] || judge . "$EFF_CWD" || return 1
+      return 0
+      ;;
+  esac
+  # Locate the search tool; what precedes it (xargs, command, git, env) is a
+  # launcher, and xargs means the file list arrives on stdin.
+  while [ $# -gt 0 ]; do
+    w="${1##*/}"
+    shift
+    case "$w" in
+      grep|egrep|fgrep|rg|ag|ack) tool="$w"; break ;;
+      xargs) fed=1 ;;
+    esac
+  done
+  [ -n "$tool" ] || return 0
+  local pending=1 skip=0 endopts=0 before="$NAMED"
+  for w in "$@"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    if [ "$endopts" = 0 ]; then
+      case "$w" in
+        --) endopts=1; continue ;;
+        -e|-f|--regexp|--file) pending=0; skip=1; continue ;;
+        --regexp=*|--file=*) pending=0; continue ;;
+        -A|-B|-C|-m|-d|-D|--max-count|--context|--after-context|--before-context|--max-depth)
+          skip=1; continue ;;
+        -t|-T|-g|-j|-M|-E|-r|--type|--type-not|--glob|--iglob|--replace|--threads|--sort|--sortr|--encoding|--max-filesize)
+          [ "$tool" = rg ] && skip=1; continue ;;
+        --files) [ "$tool" = rg ] && pending=0; continue ;;
+        -*) continue ;;
+        *[\<\>]*)
+          # `2>/dev/null` carries its own target; a bare `>`/`2>` takes the next word.
+          case "$w" in *[\<\>]) skip=1 ;; esac
+          continue ;;
+      esac
+    fi
+    if [ "$pending" = 1 ]; then pending=0; continue; fi
+    judge "$w" "$EFF_CWD" || return 1
+  done
+  [ "$NAMED" -gt "$before" ] && return 0
+  # No path operand of its own: a search fed through a pipe or xargs reads its
+  # input from upstream (whose `find` roots were judged there); otherwise it
+  # searches the directory it runs in.
+  [ "$piped" = 1 ] || [ "$fed" = 1 ] && return 0
+  judge . "$EFF_CWD"
+}
+
+# 0 when EVERY path the search names is outside the index (and it names one).
+# A search that names no path searches its working directory, judged the same.
+targets_outside_index() {
+  local base prefix line piped=0 seg_piped
+  NAMED=0
+  case "$TOOL" in
+    Grep)
+      judge "${GPATH:-.}" "$CWD" || return 1
+      ;;
+    Glob)
+      base="$CWD"
+      [ -n "$GLOB_PATH" ] && { base="$(abs_of "$GLOB_PATH" "$CWD")" || return 1; }
+      # The pattern's literal leading directories (`node_modules/x/**/*.js` ->
+      # `node_modules/x`) are the tree it can match in.
+      prefix="$(printf '%s' "$GP" | sed -E 's#(^|/)[^/]*[][*?{}].*$##')"
+      judge "${prefix:-.}" "$base" || return 1
+      ;;
+    Bash)
+      local -a words
+      words=()
+      EFF_CWD="$CWD"
+      while IFS= read -r line; do
+        case "$line" in
+          $'\036'*)
+            seg_piped=0; [ "$line" = $'\036|' ] && seg_piped=1
+            bash_segment "$piped" "${words[@]}" || return 1
+            words=(); piped="$seg_piped"
+            continue ;;
+        esac
+        words+=("$line")
+      done <<EOF
+$(printf '%s' "$CMD" | awk "$SHELL_WORDS_AWK")
+EOF
+      bash_segment "$piped" "${words[@]}" || return 1
+      [ "$NAMED" -gt 0 ] || judge . "$EFF_CWD" || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  [ "$NAMED" -gt 0 ]
+}
+
+# Every denial passes through here: a search whose targets all lie outside the
+# index goes to grep, where it belongs.
+deny_unless_outside() {
+  targets_outside_index && exit 0
+  emit_deny "$1"
+}
+
 # Convert a would-be denial into a request. Called INSTEAD of emit_deny on the
 # Bash path, never before rule evaluation -- checking the token first would make
-# it fire on any command merely containing the string.
+# it fire on any command merely containing the string. A search outside the
+# index needs no one's approval, so that is settled first.
 deny_or_ask() {
+  targets_outside_index && exit 0
   if printf '%s' "$CMD" | grep -q 'cortex:grep-ok'; then emit_ask "$ASK_MSG"; fi
   emit_deny "$1"
 }
@@ -284,13 +545,14 @@ case "$TOOL" in
     if [ -n "$GPATH" ] && printf '%s' "$GPATH" | grep -Eiq "$NONCODE_RE"; then scoped_noncode=1; fi
     # Allow only when clearly scoped to non-code; unscoped or code → redirect.
     if [ "$scoped_noncode" = "1" ] && [ "$scoped_code" = "0" ]; then exit 0; fi
-    emit_deny "$GREP_MSG"
+    deny_unless_outside "$GREP_MSG"
     ;;
   Glob)
     GP="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.pattern // empty' 2>/dev/null)"
+    GLOB_PATH="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.path // empty' 2>/dev/null)"
     # Redirect only code-targeted globs; arbitrary/non-code file discovery has
     # no graph equivalent, so allow it.
-    if printf '%s' "$GP" | grep -Eiq "$CODE_RE"; then emit_deny "$GLOB_MSG"; fi
+    if printf '%s' "$GP" | grep -Eiq "$CODE_RE"; then deny_unless_outside "$GLOB_MSG"; fi
     exit 0
     ;;
   Bash)

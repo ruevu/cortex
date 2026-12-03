@@ -1,8 +1,18 @@
 import { describe, it, expect } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, chmodSync, readFileSync, realpathSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  existsSync,
+  chmodSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+} from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GraphStore } from "../../src/graph/store.js";
 
 const HOOK = join(process.cwd(), "hooks/prefer-cortex.sh");
 
@@ -516,5 +526,145 @@ describe("prefer-cortex.sh — the denial must not teach the bypass", () => {
     const bash = (c: string) => run({ tool_name: "Bash", cwd: repo, tool_input: { command: c } });
     expect(bash('git commit -m "document cortex:grep-ok in the hook"')).toBe("allow");
     expect(bash("grep -n TODO README.md # cortex:grep-ok")).toBe("allow");
+  });
+});
+
+// --- Paths outside the index --------------------------------------------------
+// The gate redirects a search to Cortex, which is only right where Cortex can
+// answer it. A gitignored or vendored tree (node_modules, a build output) is in
+// neither the graph nor search_code's ripgrep walk, which honors .gitignore —
+// so denying a grep there left no retrieval path at all but the user-approved
+// escape. These fixtures are a REAL git repo (so `git check-ignore` answers) with
+// a REAL graph DB built through GraphStore (so the hook's query is pinned to
+// the store's actual schema, not a copy of it).
+const HAS_SQLITE3 = spawnSync("sqlite3", ["-version"], { stdio: "ignore" }).status === 0;
+
+function graphRepo(opts: { keepStoreOpen?: boolean } = {}): { repo: string; store: GraphStore | null } {
+  const repo = mkdtempSync(join(tmpdir(), "cortex-outside-"));
+  gitInit(repo);
+  writeFileSync(join(repo, ".gitignore"), "node_modules/\nout/\n");
+  const files: Record<string, string> = {
+    "src/a.ts": "export const a = 1;\n",
+    "src/b.ts": "export const b = 2;\n",
+    "node_modules/pkg/index.js": "module.exports = 1;\n",
+    "out/main.js": "console.log(1);\n",
+    // Committed but never indexed (the indexer's skip-list, a .cortexignore, a
+    // file newer than the last index): not gitignored, and not in the graph.
+    "vendor/lib.ts": "export const v = 3;\n",
+  };
+  for (const [rel, body] of Object.entries(files)) {
+    mkdirSync(join(repo, rel, ".."), { recursive: true });
+    writeFileSync(join(repo, rel), body);
+  }
+  mkdirSync(join(repo, ".cortex"), { recursive: true });
+  const store = new GraphStore(join(repo, ".cortex", "db"));
+  for (const rel of ["src/a.ts", "src/b.ts"]) {
+    store.createNode({ kind: "file", name: "__file__", qualified_name: `p.${rel}`, file_path: rel });
+  }
+  if (opts.keepStoreOpen) return { repo, store };
+  store.close();
+  return { repo, store: null };
+}
+
+function decide(repo: string, tool_name: string, tool_input: object, cwd = repo): Decision {
+  return run({ tool_name, cwd, tool_input });
+}
+
+describe("prefer-cortex.sh — a path Cortex never indexed is greppable", () => {
+  const { repo } = graphRepo();
+  const bash = (command: string) => decide(repo, "Bash", { command });
+
+  it("allows a Grep whose path is gitignored (node_modules, build output)", () => {
+    expect(decide(repo, "Grep", { pattern: "exports", path: join(repo, "node_modules/pkg") })).toBe("allow");
+    expect(decide(repo, "Grep", { pattern: "log", path: "out", type: "js" })).toBe("allow");
+  });
+
+  it("allows a Bash grep/rg whose targets are gitignored, in the shapes agents write", () => {
+    expect(bash("rg exports node_modules/pkg")).toBe("allow");
+    expect(bash('grep -rn "exports" node_modules')).toBe("allow");
+    expect(bash(`grep -rn exports ${repo}/node_modules/pkg/index.js | head -20`)).toBe("allow");
+    expect(bash("grep -rn exports node_modules/pkg 2>/dev/null")).toBe("allow");
+    expect(bash("find node_modules/pkg -name '*.js' | xargs grep -l exports")).toBe("allow");
+    expect(bash("find node_modules/pkg -name '*.js' -exec grep -l exports {} \;")).toBe("allow");
+  });
+
+  it("resolves targets after a leading `cd`, and never counts the cd's own argument", () => {
+    // The cd argument is the indexed checkout itself; the search is not.
+    expect(bash(`cd ${repo} && grep -rn exports node_modules/pkg`)).toBe("allow");
+    expect(bash(`cd ${repo}/node_modules && rg exports pkg`)).toBe("allow");
+  });
+
+  it.skipIf(!HAS_SQLITE3)("allows a committed path that holds no indexed file (graph says so)", () => {
+    expect(bash("rg needle vendor")).toBe("allow");
+    expect(decide(repo, "Grep", { pattern: "v", path: "vendor/lib.ts" })).toBe("allow");
+  });
+
+  it("allows a target outside every git repo", () => {
+    const loose = mkdtempSync(join(tmpdir(), "cortex-loose-"));
+    writeFileSync(join(loose, "x.ts"), "x\n");
+    expect(bash(`rg needle ${loose}`)).toBe("allow");
+    expect(decide(repo, "Grep", { pattern: "x", type: "ts", path: loose })).toBe("allow");
+  });
+
+  it("allows a code Glob rooted in an unindexed tree", () => {
+    expect(decide(repo, "Glob", { pattern: "node_modules/pkg/**/*.js" })).toBe("allow");
+    expect(decide(repo, "Glob", { pattern: "**/*.js", path: join(repo, "node_modules") })).toBe("allow");
+  });
+
+  it("does not ask the user to approve a search there is nothing to approve", () => {
+    expect(bash("rg 'a(?=b)' node_modules/pkg # cortex:grep-ok")).toBe("allow");
+  });
+});
+
+describe("prefer-cortex.sh — indexed code stays gated", () => {
+  const { repo } = graphRepo();
+  const bash = (command: string) => decide(repo, "Bash", { command });
+
+  it("denies a search over indexed code", () => {
+    expect(bash("rg needle src")).toBe("deny");
+    expect(bash("grep -rn needle src/a.ts")).toBe("deny");
+    expect(decide(repo, "Grep", { pattern: "needle", path: "src" })).toBe("deny");
+    expect(decide(repo, "Glob", { pattern: "src/**/*.ts" })).toBe("deny");
+  });
+
+  it("denies the whole checkout, however it is named", () => {
+    expect(bash("grep -rn needle .")).toBe("deny");
+    expect(bash(`rg needle ${repo}`)).toBe("deny");
+    expect(bash(`cd ${repo}/node_modules && rg needle ..`)).toBe("deny");
+  });
+
+  it("denies when ANY target is indexed, even alongside an unindexed one", () => {
+    expect(bash("rg needle node_modules/pkg src")).toBe("deny");
+    expect(bash("rg needle node_modules/pkg; rg needle")).toBe("deny");
+  });
+
+  it("reads the PATTERN as a pattern, not as a path, even when it names an ignored dir", () => {
+    // `grep -rn node_modules` searches the cwd for the string "node_modules".
+    expect(bash("grep -rn node_modules")).toBe("deny");
+    expect(bash("rg node_modules")).toBe("deny");
+  });
+
+  it("follows a symlink into indexed code instead of trusting where it sits", () => {
+    // A workspace package linked under node_modules is indexed code at its real path.
+    mkdirSync(join(repo, "node_modules", "@ws"), { recursive: true });
+    symlinkSync(join(repo, "src"), join(repo, "node_modules", "@ws", "core"));
+    expect(bash("rg needle node_modules/@ws/core")).toBe("deny");
+  });
+
+  it("still routes the escape token to the user for indexed code", () => {
+    expect(bash("rg 'a(?=b)' src # cortex:grep-ok")).toBe("ask");
+  });
+
+  it.skipIf(!HAS_SQLITE3)("sees file nodes still in the WAL of a store another process holds open", () => {
+    // The MCP server keeps the graph open in WAL mode, so a fresh index can sit
+    // uncheckpointed in db-wal. A reader that ignores the WAL would see an empty
+    // graph here and wave every committed path through.
+    const { repo: live, store } = graphRepo({ keepStoreOpen: true });
+    try {
+      store!.createNode({ kind: "file", name: "__file__", qualified_name: "p.vendor", file_path: "vendor/lib.ts" });
+      expect(decide(live, "Bash", { command: "rg needle vendor" })).toBe("deny");
+    } finally {
+      store!.close();
+    }
   });
 });
