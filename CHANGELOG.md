@@ -18,6 +18,36 @@ All notable changes to Cortex are documented here. The format follows
 > [`ruevu/cortex-indexer`](https://github.com/ruevu/cortex-indexer) release and
 > stays as-is — it is not part of this repository's version line.
 
+## [2.4.15] — 2026-12-04
+
+### Fixed
+
+- **Code Cortex never indexed is greppable again.** The grep gate
+  (`hooks/prefer-cortex.sh`) only asked whether the searched repo was indexed,
+  so inside an indexed checkout a grep over `node_modules`, a build output or a
+  vendored tree was denied, and the denial sent the agent to `search_code`,
+  whose ripgrep walk honors `.gitignore` and could not see those paths either.
+  The only remaining route was `cortex:grep-ok`, which interrupts the user. The
+  gate now resolves every path a search names and lets it through when all of
+  them lie outside the index: in no repo, in an unindexed checkout, gitignored,
+  or holding no file in the graph. A search over indexed code is denied as
+  before, including one that names an unindexed path beside it. A path the gate
+  cannot judge still counts as indexed.
+  - Bash searches are read positionally: a leading `cd` moves the working
+    directory instead of becoming the target, a pipe-fed or `xargs` search
+    takes its files from upstream (a `find`'s roots), redirections are skipped,
+    and the pattern never counts as a path, so `grep -rn node_modules` still
+    searches the cwd and is denied.
+  - A symlink is judged where it points: a workspace package linked under
+    `node_modules` is indexed code.
+  - The graph is read with `mode=ro`, which sees a WAL that the MCP server
+    holds open. Where macOS's `/usr/bin/sqlite3` refuses `mode=ro`, which it
+    does when no `-shm` exists and the WAL is therefore checkpointed, the read
+    falls back to `immutable=1`. Without `sqlite3`, only the `.gitignore` test
+    applies.
+  - The denial text and the SessionStart ladder now say that unindexed code is
+    greppable.
+
 ## [2.4.14] — 2026-11-24
 
 > **Upgrading:** the build cache keys on the indexer version, so the first
@@ -3266,6 +3296,7 @@ placement, record drawer for TODOs) are deferred to 0.8.5.
 - **Floating-entity placement** of post-reclamation residual nodes + aggregates.
 - **Record drawer adoption for TODOs** (the drawer already ships for decisions).
 
+[2.4.15]: https://github.com/ruevu/cortex/releases/tag/v2.4.15
 [2.4.14]: https://github.com/ruevu/cortex/releases/tag/v2.4.14
 [2.4.13]: https://github.com/ruevu/cortex/releases/tag/v2.4.13
 [2.4.12]: https://github.com/ruevu/cortex/releases/tag/v2.4.12
