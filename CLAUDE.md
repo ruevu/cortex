@@ -65,13 +65,18 @@ skips), or under which the graph holds no file (the indexer's skip-list, a
 `.cortexignore`), passes — `node_modules/<pkg>`, `out/` and vendored trees are
 greppable, because `search_code` cannot reach them. A search is denied when any
 place it can reach is indexed code, and **what the gate cannot read, it gates**:
-a variable or `$( )` operand, a launcher that moves the search (`git -C`,
-`env -C`), an `xargs` not fed by a `find` it judged, a `cd` that may not have
-run, an empty graph, a WAL it could not read, or a directory that holds an
-indexed checkout or a symlink into indexed code (a workspace package under
-`node_modules`) within three levels. Scope comes from what the search names —
-its operands, `--glob`/`--include`/`--type`, a feeding `find`'s `-name` — not
-from anywhere in the command line.
+an unquoted variable or `$( )` anywhere in the search, a program run from an
+expansion (`$RG x src`), a launcher that moves the search (`git -C`, `env -C`),
+an `xargs` not fed by a `find`/`git ls-files` it judged, a `cd` that may not
+have run (after `&&`/`||`, inside an `if`, a loop or a function), a glob that
+climbs out with `..`, an empty graph, a WAL it could not read, or a directory
+that holds an indexed checkout or a symlink into indexed code (a workspace
+package under `node_modules`) within three levels. Nested commands are read in
+their own right — a `$( )`, a here-doc fed to a shell, a `sh -c` script, an
+`eval` — while a here-doc written to a file or a commit is data. Scope comes
+from what the search names — a non-code file operand, `--glob`/`--include`, a
+`--type` known to be non-code, a feeding `find` whose every alternative tests a
+non-code `-name` — not from anywhere in the command line.
 The `cortex:grep-ok` token no longer authorizes: it returns `ask`, so **the
 user** approves a raw grep, never the agent itself. Denial text never mentions
 the token — advertising the bypass at the moment of denial is what taught the
@@ -93,7 +98,10 @@ index, an agent in a fresh worktree would have *neither* a working read nor a
 permitted search. Gate scoping and strict reads must therefore stay on the
 same axis: change one and you must change the other.
 
-Degrade-safe (any hook failure allows); loads at session start. Rationale:
+Degrade-safe where it cannot run at all — no `jq`, no payload, an unindexed
+repo, a command that runs no search tool: it allows. Fail-closed where it can:
+a search it could not read on an indexed repo is denied, as every unscoped
+search was before targets were judged. Loads at session start. Rationale:
 decisions `D-sq61`, `D-mmtb`, `D-7ca7` (and `D-b248`, superseded by the
 two-axis model — see
 [graph-storage.md](docs/architecture/graph-storage.md#two-axes)).

@@ -33,19 +33,33 @@ All notable changes to Cortex are documented here. The format follows
   unindexed checkout, gitignored, hidden (ripgrep skips dot-paths), or holding
   no file in the graph. A search over indexed code is denied as before,
   including one that names an unindexed path beside it.
-  - **What the gate cannot read, it gates.** An operand that is a variable or
-    a `$( )`, a launcher that moves the search (`git -C`, `env -C`), an
-    `xargs` not fed by a `find` the gate judged, a `cd` that may not have run
-    (after `&&`/`||`, inside a pipe) or one scoped to a `( )` subshell that has
-    ended, an empty graph, or a WAL it could not read all resolve toward the
-    denial. So does a directory that holds an indexed checkout, or a symlink
-    into indexed code (a workspace package under `node_modules`), within three
-    levels.
+  - **What the gate cannot read, it gates.** An unquoted variable or `$( )`
+    anywhere in a search (it may split into extra paths), a program run from
+    an expansion (`RG=rg; $RG x src`), a launcher that moves the search
+    (`git -C`, `env -C`), git pathspec magic (`:/`), a placeholder that climbs
+    (`{}/../src`), a glob that climbs out with `..`, an `xargs` whose stdin is
+    not a judged `find` or `git ls-files` (a redirect, `head FILE`, a find
+    whose `-exec` prints, a `grep -o` that rewrites the names), a find whose
+    roots `xargs` supplies, a `cd` that may not have run (after `&&`/`||`,
+    inside a pipe, an `if`, a loop or a function) or one scoped to a `( )`
+    subshell that has ended, an empty graph, or a WAL it could not read all
+    resolve toward the denial. So does a directory that holds an indexed
+    checkout, or a symlink into indexed code (a workspace package under
+    `node_modules`) within three levels — found in batches, so a
+    `node_modules/.bin` of thousands of links cannot hide one.
   - Bash commands are read as shell words: the pattern never counts as a path
     (`grep -rn node_modules` searches the cwd), options that take an argument
     are skipped with it, a quoted `<` or `>` is not a redirection, a glob
     operand is judged by its literal directory, and a find `-exec`'s search is
-    judged by its own operands. Here-doc bodies are not read as commands.
+    judged by its own operands. A tool name written with escapes or empty
+    quotes (`gr\ep`, `g''rep`) is still a tool name.
+  - **Nested commands are read, not gated on sight.** A `$( )` (also inside
+    double quotes, where 2.4.14 never looked), a `<( )`, a here-doc fed to a
+    shell, a `sh -c` script and an `eval` are each parsed as commands, so
+    `n=$(ps aux | grep node | wc -l)` passes and `echo "$(grep -rn x src)"` is
+    denied. A here-doc written to a file, to git or gh, or to another
+    language's interpreter is data — though an unquoted delimiter still runs
+    its substitutions, and those are read.
   - The graph is read with `mode=ro`, which sees a WAL that the MCP server
     holds open. Where macOS's `/usr/bin/sqlite3` refuses `mode=ro`, which it
     does when no `-shm` exists, the read falls back to `immutable=1` only if
@@ -57,6 +71,12 @@ All notable changes to Cortex are documented here. The format follows
 - **Non-code scope is read from what a search names**, not from anywhere in
   the command. A redirect target (`grep -rn x src > /tmp/x.txt`) or an unrelated
   file (`cat README.md && grep -rn x src`) no longer waves a code grep through.
+  Each operand is weighed alone (`grep -rn x src README.md` still judges
+  `src`), and only as a file (`package.json/../src` is judged). An excluding
+  glob (`-g '!*.md'`) limits nothing; a file type counts as non-code only when
+  it is a known non-code type (`-t md`), never an unknown one (`-t sh`, the
+  Grep tool's `type: "sh"`); a feeding `find`'s `-name` tests count only when
+  every `-o` alternative holds one that is not negated.
 - **A grep that filters piped input is never a search** (T-1kpz):
   `ps -ax | grep -- '--plugin-dir' | grep -v grep` is allowed; a recursive
   grep fed by a pipe still searches its cwd and is judged.

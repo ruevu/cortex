@@ -21,10 +21,15 @@
 #
 # What the gate cannot read, it gates. A target only turns a denial into an
 # allow when the whole command was read and every place the search can reach
-# was resolved: a variable, a launcher that moves the search (`git -C`), an
-# xargs fed from anything but a judged `find`, a tree holding an indexed
-# checkout or a symlink into indexed code — each resolves to the denial this
-# gate always issued for an unscoped search.
+# was resolved: an unquoted expansion, a launcher that moves the search
+# (`git -C`), an xargs fed from anything but a judged `find`/`git ls-files`, a
+# cd that may not have run, a tree holding an indexed checkout or a symlink
+# into indexed code — each resolves to the denial this gate always issued for
+# an unscoped search. Nested commands — a substitution, a here-doc fed to a
+# shell, `sh -c`, `eval` — are read in their own right, six levels deep.
+#
+# Known limits, both toward denying: `cd x || exit 1; rg …` reads as a cd that
+# may not have run, and a find -exec's `sh -c '… "$1"'` cannot be placed.
 #
 # Escape hatches (so a genuine code grep is never permanently wedged):
 #   - scope the search to non-code files (a non-code glob / file arg), or
@@ -209,7 +214,9 @@ kick_if_unindexed() {
 # the "conf" alternative.
 NONCODE_RE='\.(md|markdown|mdx|txt|rst|json|jsonc|ya?ml|toml|lock|ini|cfg|conf|env|xml|csv|tsv|html?|svg|log|sql|gitignore|gitattributes|editorconfig|properties)([^a-zA-Z0-9]|$)'
 CODE_RE='\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|h|cc|cpp|hpp|cxx|rb|php|swift|kt|kts|scala|vue|svelte|cs|mm|sh|bash|zsh)([^a-zA-Z0-9]|$)'
-CODE_TYPE_RE='^(ts|tsx|typescript|js|jsx|javascript|py|python|go|rust|rs|java|c|cpp|cxx|ruby|rb|php|swift|kotlin|kt|scala|vue|svelte|cs|csharp)$'
+# A file TYPE (rg -t, the Grep tool's type) counts as non-code only when it is
+# on this list; every other type, known code or not, is treated as code.
+NONCODE_TYPE_RE='^(md|markdown|mdx|json|jsonl|jsonc|json5|yaml|yml|toml|txt|text|csv|tsv|xml|html|htm|rst|sql|svg|log|ini|cfg|conf|config|env|lock|license|readme|properties|asciidoc|adoc|org|tex|diff|patch)$'
 
 GREP_MSG='This repo is indexed by Cortex. Use search_code(pattern="…") — the same ripgrep search, but each hit is annotated with its enclosing function/class. For a symbol by name use search_graph(name_pattern="…"); for callers/callees use trace_path; to read the code around a hit use get_code_snippet. Grep is fine for NON-code files (configs/docs/JSON) — scope it to those (a non-code glob/path) and it passes. It is also fine for code Cortex never indexed — a gitignored, vendored or hidden path such as node_modules/<pkg> or build output: give that directory as the search'"'"'s path argument, written out literally, and it passes unless it links into indexed code.'
 
@@ -306,13 +313,14 @@ graph_lacks() {
   [ "$out" = "10" ]
 }
 
-# The canonical, existing path $1 itself — not what lies below it.
+# The canonical, existing path $1 itself — not what lies below it. $2 nokick:
+# met only as a symlink's target, so never the place to start an index.
 basic_outside() {
   local phys="$1" root rel db
   root="$(git_root_of "$phys")"
   [ -n "$root" ] || return 0                 # in no git repo at all
   if ! repo_indexed "$root"; then            # a checkout Cortex never indexed
-    maybe_bg_index "$root"
+    [ "$2" = nokick ] || maybe_bg_index "$root"
     return 0
   fi
   add_known_root "$root"
@@ -335,10 +343,12 @@ basic_outside() {
 # symlink below it resolves to indexed code. Scanned three levels deep — the
 # depth of node_modules/@scope/pkg and of a worktree parked under a build dir.
 # Followed whether or not the tool follows links: what the gate cannot read
-# about the invocation, it gates.
+# about the invocation, it gates. find resolves the links itself, in batches
+# (`-exec realpath {} +`), so a tree of thousands never overflows one argument
+# list; past 32 that leave the tree it stops looking and gates.
 contains_index() {
   local dir="${1%/}" k e t esc=0
-  local -a links real
+  local -a links
   if [ "$KNOWN_INIT" = 0 ]; then
     KNOWN_INIT=1
     k="$(git_root_of "$CWD")"
@@ -350,39 +360,49 @@ contains_index() {
     case "$k/" in "$dir"/*) return 0 ;; esac
   done
   links=()
+  # Lines: C<dir> a .cortex below, L<path> a link (no realpath), /<path> a
+  # link's resolved target.
   while IFS= read -r e; do
-    [ -n "$e" ] || continue
-    if [ -L "$e" ]; then links+=("$e")
-    elif [ -s "$e/db" ] || [ -s "$e/graph.db" ]; then return 0
-    fi
-  done <<EOF
-$(find "$dir/" -maxdepth 3 \( -name .git -prune \) -o \( -name .cortex -type d -prune -print \) -o \( -type l -print \) 2>/dev/null)
-EOF
-  [ "${#links[@]}" -gt 0 ] || return 1
-  real=()
-  if [ "$HAVE_REALPATH" = 1 ]; then
-    while IFS= read -r t; do [ -n "$t" ] && real+=("$t"); done <<EOF
-$(realpath -q -- "${links[@]}" 2>/dev/null)
-EOF
-  else
-    [ "${#links[@]}" -le 64 ] || return 0
-    for e in "${links[@]}"; do
-      t="$(readlink "$e")" || continue
-      case "$t" in /*) ;; *) t="${e%/*}/$t" ;; esac
-      t="$(phys_path "$t")" && real+=("$t")
-    done
-  fi
-  for t in "${real[@]}"; do
-    case "$t/" in "$dir"/*) continue ;; esac     # stays inside the tree
+    case "$e" in
+      C/*) e="${e#C}"; if [ -s "$e/db" ] || [ -s "$e/graph.db" ]; then return 0; fi; continue ;;
+      L/*) links+=("${e#L}"); continue ;;
+      /*) ;;
+      *) continue ;;
+    esac
+    case "$e/" in "$dir"/*) continue ;; esac     # stays inside the tree
     esc=$((esc + 1))
     [ "$esc" -le 32 ] || return 0
-    basic_outside "$t" || return 0
-    if [ -d "$t" ]; then
-      for k in "${KNOWN_ROOTS[@]}"; do
-        case "$k/" in "${t%/}"/*) return 0 ;; esac
-      done
-    fi
+    leads_into_index "$e" && return 0
+  done <<EOF
+$(if [ "$HAVE_REALPATH" = 1 ]; then
+    find "$dir/" -maxdepth 3 \( -name .git -prune \) -o \( -name .cortex -type d -prune -exec printf 'C%s\n' {} + \) -o \( -type l -exec realpath -q -- {} + \) 2>/dev/null
+  else
+    find "$dir/" -maxdepth 3 \( -name .git -prune \) -o \( -name .cortex -type d -prune -exec printf 'C%s\n' {} + \) -o \( -type l -exec printf 'L%s\n' {} + \) 2>/dev/null
+  fi)
+EOF
+  [ "${#links[@]}" -le 64 ] || return 0
+  for e in "${links[@]}"; do
+    t="$(readlink "$e")" || continue
+    case "$t" in /*) ;; *) t="${e%/*}/$t" ;; esac
+    t="$(phys_path "$t")" || continue
+    case "$t/" in "$dir"/*) continue ;; esac
+    esc=$((esc + 1))
+    [ "$esc" -le 32 ] || return 0
+    leads_into_index "$t" && return 0
   done
+  return 1
+}
+
+# A link's canonical target $1, outside the tree that holds the link: is it
+# indexed code, or a directory holding an indexed checkout?
+leads_into_index() {
+  local t="$1" k
+  basic_outside "$t" nokick || return 0
+  if [ -d "$t" ]; then
+    for k in "${KNOWN_ROOTS[@]}"; do
+      case "$k/" in "${t%/}"/*) return 0 ;; esac
+    done
+  fi
   return 1
 }
 
@@ -397,11 +417,14 @@ outside_index() {
 }
 
 # An absolute target that may not exist (a glob the shell would expand, a typo):
-# judged as its nearest existing ancestor, the tree the search could reach.
+# judged as its nearest existing ancestor, the tree the search could reach —
+# unless the path climbs out of what does not exist (`node_modules/*/../../src`),
+# which lands wherever the expansion puts it.
 judge_abs() {
   local p="$1"
   while [ ! -e "$p" ]; do
     [ -n "$p" ] && [ "$p" != / ] || return 1
+    [ "${p##*/}" = .. ] && return 1
     p="${p%/*}"; [ -n "$p" ] || p=/
   done
   outside_index "$p"
@@ -428,38 +451,71 @@ abs_dir() {
 # unquoted ~; r = holds an unquoted redirection operator (a word of its own,
 # with its target attached when written so); E = an unquoted $-expansion, which
 # may also split; e = one inside double quotes; c = an unquoted command or
-# process substitution, kept whole. Here-doc bodies are skipped.
+# process substitution, kept whole.
 # A line \036X ends a command: X is ; (also newline), a (&&), o (||), | (pipe),
-# & (background), ( or ). Not a shell parser — a tokenizer for the shapes agents
-# write; what it misreads, the walker below resolves toward gating.
+# & (background), ( or ). A line \035TEXT is a nested command text belonging to
+# the command it precedes the end of — a substitution's inside, or a here-doc
+# body fed to anything but a data sink — with newlines as \034; the walker
+# parses it in its own right. A sink's body is data and is skipped: one read by
+# git, gh or an interpreter of another language (python, node, sqlite3, …), or
+# by cat/tee when nothing reads their output (`cat <<EOF | sh` is a script).
+# Not a shell parser — a tokenizer for the shapes agents write; what it
+# misreads, the walker below resolves toward gating.
 SHELL_WORDS_AWK='
-function flush(  t) {
+function flush(  t, b) {
   if (!have) return
   gsub(/\n/, " ", tok)
   print fl "\037" tok
-  if (hdnext) { nd++; dl[nd] = tok; dt[nd] = hdtab; hdnext = 0 }
+  if (hdnext) { nd++; dl[nd] = tok; dt[nd] = hdtab; dc[nd] = segcmd; dq[nd] = index(fl, "q") > 0; hdnext = 0 }
   else if (index(fl, "r") && tok ~ /^[0-9]*<</ && tok !~ /^[0-9]*<<</) {
     t = tok; sub(/^[0-9]*<</, "", t); hdtab = 0
     if (substr(t, 1, 1) == "-") { t = substr(t, 2); hdtab = 1 }
-    if (t == "") hdnext = 1; else { nd++; dl[nd] = t; dt[nd] = hdtab }
+    if (t == "") hdnext = 1; else { nd++; dl[nd] = t; dt[nd] = hdtab; dc[nd] = segcmd; dq[nd] = index(fl, "q") > 0 }
+  }
+  else if (segcmd == "" && !index(fl, "r") && tok !~ /^[A-Za-z_][A-Za-z0-9_]*=/ \
+           && !(fl == "" && tok ~ /^(!|[{]|[}]|if|then|else|elif|do|while|until|time)$/)) {
+    b = tok; sub(/.*\//, "", b); segcmd = b
   }
   tok = ""; have = 0; fl = ""
 }
-function sep(k) { flush(); print "\036" k }
+function endcmd(k) { print "\036" k; if (k == "|" && nd) hdpipe = 1; segcmd = "" }
+function sep(k) { flush(); endcmd(k) }
 function skipblank() { while (i < n && substr(buf, i + 1, 1) ~ /[ \t\n]/) i++ }
-function heredocs(  k, rest, e, line) {
+function nested(text) { gsub(/\n/, "\034", text); print "\035" text }
+function heredocs(  k, rest, e, line, body, sink) {
+  sink = 1
   for (k = 1; k <= nd; k++) {
+    if (dc[k] ~ /^(cat|tee)$/) { if (hdpipe) sink = 0 }
+    else if (dc[k] !~ /^(git|gh|python|python3|node|ruby|perl|php|psql|sqlite3|mysql|jq|awk|sed|patch|base64|wc)$/) sink = 0
+  }
+  for (k = 1; k <= nd; k++) {
+    body = ""
     while (i < n) {
       rest = substr(buf, i + 1); e = index(rest, "\n")
       if (e == 0) { line = rest; i = n } else { line = substr(rest, 1, e - 1); i += e }
       if (dt[k]) sub(/^\t+/, "", line)
       if (line == dl[k]) break
+      body = body line "\n"
     }
+    if (!sink) nested(body)
+    else if (!dq[k]) body_substs(body)
   }
-  nd = 0
+  nd = 0; hdpipe = 0
 }
-function subst_paren(  depth, ch, sq, dq) {
-  depth = 0; sq = 0; dq = 0
+# A data body still has its substitutions run when its delimiter is unquoted.
+function body_substs(body,  sb, sn, si, st, ch) {
+  sb = buf; sn = n; si = i; st = tok
+  buf = body; n = length(body)
+  for (i = 1; i <= n; i++) {
+    ch = substr(buf, i, 1)
+    if (ch == "\\") i++
+    else if (ch == "$" && substr(buf, i + 1, 1) == "(") { i++; subst_paren() }
+    else if (ch == "`") subst_tick()
+  }
+  buf = sb; n = sn; i = si; tok = st
+}
+function subst_paren(  depth, ch, sq, dq, start) {
+  depth = 0; sq = 0; dq = 0; start = i
   for (; i <= n; i++) {
     ch = substr(buf, i, 1); tok = tok ch
     if (sq) { if (ch == "\047") sq = 0; continue }
@@ -468,25 +524,30 @@ function subst_paren(  depth, ch, sq, dq) {
     if (ch == "\047") sq = 1
     else if (ch == "\"") dq = 1
     else if (ch == "(") depth++
-    else if (ch == ")") { depth--; if (depth == 0) return }
+    else if (ch == ")") { depth--; if (depth == 0) { nested(substr(buf, start + 1, i - start - 1)); return } }
   }
+  nested(substr(buf, start + 1))
 }
-function subst_tick(  ch) {
+function subst_tick(  ch, start) {
+  start = i
   for (i++; i <= n; i++) {
     ch = substr(buf, i, 1); tok = tok ch
     if (ch == "\\") { i++; tok = tok substr(buf, i, 1); continue }
-    if (ch == "`") return
+    if (ch == "`") { nested(substr(buf, start + 1, i - start - 1)); return }
   }
+  nested(substr(buf, start + 1))
 }
 { buf = buf $0 "\n" }
 END {
-  n = length(buf); tok = ""; have = 0; fl = ""; q = ""; nd = 0; hdnext = 0
+  n = length(buf); tok = ""; have = 0; fl = ""; q = ""; nd = 0; hdnext = 0; hdpipe = 0; segcmd = ""
   for (i = 1; i <= n; i++) {
     c = substr(buf, i, 1); d = substr(buf, i + 1, 1)
     if (q != "") {
       if (c == q) q = ""
       else if (q == "\"" && c == "\\" && (d == "\"" || d == "\\" || d == "$" || d == "`")) { tok = tok d; i++ }
-      else if (q == "\"" && (c == "`" || (c == "$" && d ~ /[A-Za-z_{(0-9@*#?$!-]/))) { fl = fl "e"; tok = tok c }
+      else if (q == "\"" && c == "$" && d == "(") { fl = fl "e"; tok = tok c; i++; subst_paren() }
+      else if (q == "\"" && c == "`") { fl = fl "e"; tok = tok c; subst_tick() }
+      else if (q == "\"" && c == "$" && d ~ /[A-Za-z_{0-9@*#?$!-]/) { fl = fl "e"; tok = tok c }
       else tok = tok c
       continue
     }
@@ -502,7 +563,7 @@ END {
     else if (c == "`") { tok = tok c; have = 1; fl = fl "c"; subst_tick() }
     else if (c == "$" && d ~ /[A-Za-z_{0-9@*#?$!-]/) { tok = tok c; have = 1; fl = fl "E" }
     else if (c == " " || c == "\t") flush()
-    else if (c == "\n") { sep(";"); if (nd) heredocs() }
+    else if (c == "\n") { flush(); if (nd) heredocs(); endcmd(";") }
     else if (c == ";") { if (d == ";" || d == "&") i++; sep(";") }
     else if (c == "(" || c == ")") sep(c)
     else if (c == "|") { if (d == "|") { i++; sep("o") } else { if (d == "&") i++; sep("|") } skipblank() }
@@ -527,26 +588,99 @@ TOOL_WORD_RE='(^|[^A-Za-z0-9_.-])(grep|egrep|fgrep|rg|ag|ack)([^A-Za-z0-9_.-]|$)
 REDIR_RE='^([0-9]*|&)(<<<|<<-|<<|<&|>&|>>|>\||<|>)(.*)$'
 
 WT=(); WF=()          # the current command's words, and their flags
+NEST=()               # nested command texts that belong to it
 SEARCHES=0            # search invocations found
 GATE=0                # 1 = a search the gate could not place
 TARGETS=()            # absolute paths the searches reach
 EFF_CWD=""            # the shell's cwd at this point; empty = unknown
+COMPOUND=0            # depth inside if/while/for/case/{ }: a cd there may not run
+NEST_DEPTH=0          # nested texts being read; past 6 the search is gated
+NEST_PH=""            # a placeholder an enclosing find/xargs substitutes into a script
+KICK_PATH=""          # the first path a search names, for the auto-index kick
 SEG_PREV=""; SEG_NEXT=""; SEG_KIND=""
-PF_OK=0; PF_ROOTS=(); PF_SCOPE=(); PF_UNKNOWN=0   # a find feeding this pipeline
-FED_ROOTS=(); FED_SCOPE=(); FED_UNKNOWN=0         # names a search is handed
+PF_OK=0; PF_ROOTS=(); PF_NC=0; PF_UNKNOWN=0       # a lister feeding this pipeline
+FED_ROOTS=(); FED_NC=0; FED_UNKNOWN=0             # names a search is handed
+FX=(); FXI=0                                      # a find expression, simplified
 
-# Scope words: what a search names or filters files by. Counted into SC_NC /
-# SC_C (non-code / code), case-insensitively, without a grep per word.
+# Filter words: a glob, file regex or type a search restricts itself to.
+# Counted into SC_NC / SC_C (non-code / code), case-insensitively, without a
+# grep per word. An excluding glob (`!*.md`) restricts nothing it names.
 scope_word() {
+  case "$1" in '!'*) return 0 ;; esac
   shopt -s nocasematch
   [[ $1 =~ $NONCODE_RE ]] && SC_NC=$((SC_NC + 1))
   [[ $1 =~ $CODE_RE ]] && SC_C=$((SC_C + 1))
   shopt -u nocasematch
+  return 0
 }
+# Only a type known to be non-code counts as non-code; any other (sh, lua, an
+# unknown name) may be code the graph holds.
 scope_type() {
   shopt -s nocasematch
-  if [[ $1 =~ $CODE_TYPE_RE ]]; then SC_C=$((SC_C + 1)); else SC_NC=$((SC_NC + 1)); fi
+  if [[ $1 =~ $NONCODE_TYPE_RE ]]; then SC_NC=$((SC_NC + 1)); else SC_C=$((SC_C + 1)); fi
   shopt -u nocasematch
+  return 0
+}
+# A non-code file by its name: grep is the right tool for it wherever it is.
+noncode_name() {
+  local r=1
+  shopt -s nocasematch
+  [[ $1 =~ $NONCODE_RE ]] && ! [[ $1 =~ $CODE_RE ]] && r=0
+  shopt -u nocasematch
+  return "$r"
+}
+# A path operand ($1, absolute form $2 when known) that names a non-code FILE:
+# judged by its last component, never through a `..` and never a directory
+# (`docs.md/` can hold anything).
+noncode_file() {
+  local p="${1%/}"
+  case "/$p/" in */../*) return 1 ;; esac
+  [ -n "$2" ] && [ -d "$2" ] && return 1
+  noncode_name "${p##*/}"
+}
+
+# A name test's pattern that matches only non-code names. A regex alternation
+# (`.*\.(md|ts)`) can name code under a non-code suffix, so it never counts.
+noncode_test() {
+  case "$1" in *'|'*) return 1 ;; esac
+  noncode_name "$1"
+}
+
+# The simplified find expression FX — ( ) ! -o, N+ for a name test on non-code,
+# P for any other primary — is restricted to non-code names when every
+# alternative holds a non-negated N+ (or a group that is restricted).
+fx_or() {
+  local all=0
+  while :; do
+    fx_and || all=1
+    [ "$FXI" -lt "${#FX[@]}" ] && [ "${FX[$FXI]}" = -o ] || break
+    FXI=$((FXI + 1))
+  done
+  return "$all"
+}
+fx_and() {
+  local any=1
+  while [ "$FXI" -lt "${#FX[@]}" ]; do
+    case "${FX[$FXI]}" in
+      -o|')') break ;;
+      '!') FXI=$((FXI + 1)); fx_factor ;;      # negated: restricts nothing
+      *) fx_factor && any=0 ;;
+    esac
+  done
+  return "$any"
+}
+fx_factor() {
+  local t="${FX[$FXI]}" r
+  FXI=$((FXI + 1))
+  case "$t" in
+    '(')
+      fx_or; r=$?
+      [ "$FXI" -lt "${#FX[@]}" ] && [ "${FX[$FXI]}" = ')' ] && FXI=$((FXI + 1))
+      return "$r" ;;
+    N+) return 0 ;;
+    '!') fx_factor; return 1 ;;
+  esac
+  return 1
 }
 
 # A redirection word: RD_KIND = in (stdin from a file), doc (a here-doc or
@@ -559,23 +693,14 @@ read_redir() {
   case "${BASH_REMATCH[2]}" in
     '<<<'|'<<'|'<<-') RD_KIND=doc ;;
     '<') case "${BASH_REMATCH[1]}" in ''|0) RD_KIND=in ;; esac ;;
+    '<&') case "${BASH_REMATCH[1]}" in ''|0) RD_KIND=dup ;; esac ;;
   esac
   return 0
 }
 
-add_target() {   # $1 word, $2 its flags, $3 the directory it is relative to
-  abs_dir "$1" "$2" "$3"
-  if [ -n "$ABS" ]; then SEG_T+=("$ABS"); else SEG_UNKNOWN=1; fi
-}
 find_root() {
   abs_dir "$1" "$2" "$3"
   if [ -n "$ABS" ]; then FED_ROOTS+=("$ABS"); else FED_UNKNOWN=1; fi
-}
-use_fed() {
-  local w
-  [ "$FED_UNKNOWN" = 1 ] && SEG_UNKNOWN=1
-  SEG_T+=("${FED_ROOTS[@]}")
-  for w in "${FED_SCOPE[@]}"; do scope_word "$w"; done
 }
 
 # Option tables: OPTK is the kind of argument an option takes — "" none, a
@@ -625,22 +750,29 @@ take_value() {   # $1 kind, $2 the option's argument, $3 its flags
 # (xargs after a judged find), ph = only where the placeholder $7 stands
 # (-exec's {}, xargs -I), unknown = from anywhere.
 # Adds its targets to TARGETS, or sets GATE; a filter of piped input is no
-# search at all.
+# search at all. A target needs no judging when it is a non-code file by name,
+# when the search filters itself to non-code (--glob/--include/-t), or — for
+# names a find hands it — when that find's -name tests are non-code.
 search_seg() {
   local tool="$1" j="$2" end="$3" scwd="$4" piped="$5" fed="$6" ph="$7"
-  local w f ch rest pending=1 endopts=0 want="" recursive=0 ops=0 ph_seen=0
+  local w f r ch rest pending=1 endopts=0 want="" recursive=0 ph_seen=0 k filt=0 rewrites=0
   local stdin_file="$pre_in" stdin_flags="$pre_in_f" stdin_doc="$pre_doc"
-  SEG_T=(); SC_NC=0; SC_C=0; SEG_UNKNOWN=0; SEG_SPLIT=0
+  local -a opw opf
+  opw=(); opf=()
+  SC_NC=0; SC_C=0; SEG_UNKNOWN=0
   case "$tool" in grep|egrep|fgrep) ;; *) recursive=1 ;; esac
   while [ "$j" -lt "$end" ]; do
     w="${WT[$j]}"; f="${WF[$j]}"; j=$((j + 1))
-    case "$f" in *E*|*c*) SEG_SPLIT=1 ;; esac
+    # An unquoted expansion may split into anything, extra paths included.
+    case "$f" in *E*|*c*) SEG_UNKNOWN=1 ;; esac
+    # A name an enclosing find or xargs puts into this script.
+    if [ -n "$NEST_PH" ]; then case "$w" in *"$NEST_PH"*) SEG_UNKNOWN=1 ;; esac; fi
     if [ -n "$want" ]; then take_value "$want" "$w" "$f"; want=""; continue; fi
     case "$f" in *r*)
       read_redir "$w"
       case "$RD_KIND" in
         bad) SEG_UNKNOWN=1 ;;
-        doc) stdin_doc=1 ;;
+        doc|dup) stdin_doc=1 ;;
         in) [ -n "$RD_TGT" ] && { stdin_file="$RD_TGT"; stdin_flags="$f"; } ;;
       esac
       if [ -z "$RD_TGT" ]; then
@@ -654,6 +786,11 @@ search_seg() {
         --version|--help|--type-list) SEG_KIND=other; return 0 ;;
         --recursive|--dereference-recursive) recursive=1; continue ;;
         --files) pending=0; continue ;;
+        --only-matching|--replace=*|--output=*) rewrites=1 ;;
+        --replace|--output) rewrites=1 ;;
+      esac
+      case "$w" in
+        --only-matching) continue ;;
         --*=*) long_kind "$tool" "${w%%=*}"; take_value "$OPTK" "${w#*=}" "$f"; continue ;;
         --*)
           long_kind "$tool" "$w"
@@ -664,6 +801,8 @@ search_seg() {
           while [ -n "$rest" ]; do
             ch="${rest:0:1}"; rest="${rest:1}"
             case "$tool" in grep|egrep|fgrep) case "$ch" in r|R) recursive=1 ;; esac ;; esac
+            # Printing only the match, or a replacement, rewrites the lines.
+            case "$tool:$ch" in *:o|rg:r) rewrites=1 ;; esac
             short_kind "$tool" "$ch"
             if [ -n "$OPTK" ]; then
               [ "$OPTK" = p ] && pending=0
@@ -675,45 +814,74 @@ search_seg() {
       esac
     fi
     if [ "$pending" = 1 ]; then pending=0; continue; fi
-    if [ -n "$ph" ]; then case "$w" in *"$ph"*) ph_seen=1; continue ;; esac; fi
+    if [ -n "$ph" ]; then
+      case "$w" in
+        "$ph") ph_seen=1; continue ;;
+        *"$ph"*)
+          # A placeholder inside a longer word: each handed name is put in its
+          # place. One that climbs (`{}/../src`) can land anywhere above it.
+          ph_seen=1
+          case "/$w/" in */../*) SEG_UNKNOWN=1; continue ;; esac
+          for r in "${FED_ROOTS[@]}"; do opw+=("${w//"$ph"/$r}"); opf+=("$f"); done
+          continue ;;
+      esac
+    fi
     [ "$w" = - ] && continue                    # stdin, named
-    ops=$((ops + 1))
-    scope_word "$w"
-    add_target "$w" "$f" "$scwd"
+    # git's pathspec magic (`:/`, `:(top)`) resolves from the top of the tree.
+    if [ "$tool" = git-grep ]; then case "$w" in :*) SEG_UNKNOWN=1; continue ;; esac; fi
+    opw+=("$w"); opf+=("$f")
   done
-  case "$fed" in
-    unknown) SEG_UNKNOWN=1 ;;
-    fed) use_fed ;;
-    ph) [ "$ph_seen" = 1 ] && use_fed ;;
-  esac
-  if [ "$ops" = 0 ] && [ "$fed" != unknown ] && [ "$fed" != fed ] && [ "$ph_seen" = 0 ]; then
+  [ "$fed" = unknown ] && SEG_UNKNOWN=1
+  if [ "${#opw[@]}" = 0 ] && [ "$fed" != unknown ] && [ "$fed" != fed ] && [ "$ph_seen" = 0 ]; then
     if [ -n "$stdin_file" ]; then
-      scope_word "$stdin_file"
-      add_target "$stdin_file" "$stdin_flags" "$scwd"
+      opw+=("$stdin_file"); opf+=("$stdin_flags")
     else
       # No path given. grep without -r reads stdin; rg/ag/ack read a piped or
       # redirected stdin; git grep and a recursive grep search the cwd.
+      # A filter passes on (a subset of) the lines it reads — unless it prints
+      # only the match or a replacement, which is not the lines it was handed.
       case "$tool" in
         git-grep) ;;
-        grep|egrep|fgrep) [ "$recursive" = 1 ] || { SEG_KIND=filter; return 0; } ;;
-        *) if [ "$piped" = 1 ] || [ "$stdin_doc" = 1 ]; then SEG_KIND=filter; return 0; fi ;;
+        grep|egrep|fgrep) [ "$recursive" = 1 ] || { seg_filter; return 0; } ;;
+        *) if [ "$piped" = 1 ] || [ "$stdin_doc" = 1 ]; then seg_filter; return 0; fi ;;
       esac
-      add_target . "" "$scwd"
+      opw+=(.); opf+=("")
     fi
   fi
   SEG_KIND=search
   SEARCHES=$((SEARCHES + 1))
-  # Scoped to non-code by what it names: grep is the right tool, wherever it is.
-  if [ "$SC_NC" -gt 0 ] && [ "$SC_C" = 0 ] && [ "$SEG_SPLIT" = 0 ]; then return 0; fi
   if [ "$SEG_UNKNOWN" = 1 ]; then GATE=1; return 0; fi
-  TARGETS+=("${SEG_T[@]}")
+  [ "$SC_NC" -gt 0 ] && [ "$SC_C" = 0 ] && filt=1
+  k=0
+  while [ "$k" -lt "${#opw[@]}" ]; do
+    w="${opw[$k]}"; f="${opf[$k]}"; k=$((k + 1))
+    abs_dir "$w" "$f" "$scwd"
+    [ -z "$KICK_PATH" ] && [ -n "$ABS" ] && KICK_PATH="$ABS"
+    # Scoped to non-code by a filter or by its own name: no need to judge it.
+    [ "$filt" = 1 ] && continue
+    noncode_file "$w" "$ABS" && continue
+    [ -n "$ABS" ] || { GATE=1; return 0; }
+    TARGETS+=("$ABS")
+  done
+  if [ "$fed" = fed ] || [ "$ph_seen" = 1 ]; then
+    [ "$FED_UNKNOWN" = 1 ] && { GATE=1; return 0; }
+    [ "$filt" = 1 ] || [ "$FED_NC" = 1 ] || TARGETS+=("${FED_ROOTS[@]}")
+  fi
+  return 0
 }
+seg_filter() { if [ "$rewrites" = 1 ]; then SEG_KIND=other; else SEG_KIND=filter; fi; }
 
 # `find ROOTS… EXPRESSION`: its roots are what an -exec'd search, or an xargs
-# search downstream, is handed; its -name/-path values are that search's scope.
-find_seg() {   # $1 first argument's index, $2 end, $3 cwd
-  local j="$1" end="$2" scwd="$3" k w nroots=0
-  FED_ROOTS=(); FED_SCOPE=(); FED_UNKNOWN=0
+# search downstream, is handed. FED_NC = 1 when its expression can only match
+# non-code names (fx_or). Its output is a list of names (SEG_KIND find) only
+# when no action prints anything else. $4 non-empty when xargs hands it
+# arguments: its roots are then unknown.
+find_seg() {   # $1 first argument's index, $2 end, $3 cwd, $4 handed
+  local j="$1" end="$2" scwd="$3" handed="$4" k w f nroots=0 names=1 x
+  local -a ex_s ex_e ex_d
+  ex_s=(); ex_e=(); ex_d=()
+  FED_ROOTS=(); FED_NC=0; FED_UNKNOWN=0; FX=(); FXI=0
+  [ -n "$handed" ] && FED_UNKNOWN=1
   while [ "$j" -lt "$end" ]; do
     case "${WT[$j]}" in
       -H|-L|-P|-E|-X|-d|-s|-x) j=$((j + 1)) ;;
@@ -729,10 +897,19 @@ find_seg() {   # $1 first argument's index, $2 end, $3 cwd
   done
   [ "$nroots" -gt 0 ] || find_root . "" "$scwd"
   while [ "$j" -lt "$end" ]; do
-    w="${WT[$j]}"; j=$((j + 1))
+    w="${WT[$j]}"; f="${WF[$j]}"; j=$((j + 1))
+    case "$f" in *r*)
+      read_redir "$w"; [ -z "$RD_TGT" ] && j=$((j + 1))
+      continue ;;
+    esac
     case "$w" in
+      '('|')'|'!') FX+=("$w") ;;
+      -not) FX+=('!') ;;
+      -o|-or|,) FX+=(-o) ;;
+      -a|-and) ;;
       -name|-iname|-path|-ipath|-wholename|-iwholename|-regex|-iregex)
-        FED_SCOPE+=("${WT[$j]}"); j=$((j + 1)) ;;
+        if noncode_test "${WT[$j]}"; then FX+=(N+); else FX+=(P); fi
+        j=$((j + 1)) ;;
       -exec|-execdir|-ok|-okdir)
         k="$j"
         while [ "$k" -lt "$end" ]; do
@@ -740,15 +917,56 @@ find_seg() {   # $1 first argument's index, $2 end, $3 cwd
           k=$((k + 1))
         done
         # -execdir runs in each found directory: relative operands are unknown.
-        if [ "$w" = -exec ] || [ "$w" = -ok ]; then
-          cmd_walk "$j" "$k" "$scwd" 0 ph "{}" 0
-        else
-          cmd_walk "$j" "$k" "" 0 ph "{}" 0
-        fi
-        j=$((k + 1)) ;;
+        ex_s+=("$j"); ex_e+=("$k")
+        case "$w" in -exec|-ok) ex_d+=("$scwd") ;; *) ex_d+=("") ;; esac
+        FX+=(P); names=0; j=$((k + 1)) ;;
+      -printf|-ls) FX+=(P); names=0; [ "$w" = -printf ] && j=$((j + 1)) ;;
+      -fprintf) FX+=(P); j=$((j + 2)) ;;
+      -type|-xtype|-maxdepth|-mindepth|-newer|-anewer|-cnewer|-Bnewer|-newer??|-perm|-size|-user|-group|-uid|-gid|-mtime|-mmin|-atime|-amin|-ctime|-cmin|-Btime|-Bmin|-links|-inum|-samefile|-fstype|-used|-regextype|-context|-lname|-ilname|-flags|-fprint|-fprint0|-fls)
+        FX+=(P); j=$((j + 1)) ;;
+      *) FX+=(P) ;;
     esac
   done
-  SEG_KIND=find
+  fx_or && [ "$FXI" -ge "${#FX[@]}" ] && FED_NC=1
+  x=0
+  while [ "$x" -lt "${#ex_s[@]}" ]; do
+    cmd_walk "${ex_s[$x]}" "${ex_e[$x]}" "${ex_d[$x]}" 0 ph "{}" 0
+    x=$((x + 1))
+  done
+  if [ "$names" = 1 ]; then SEG_KIND=find; else SEG_KIND=other; fi
+}
+
+# `git ls-files [PATHSPEC…]` lists names like a find over its pathspecs (or
+# the cwd): FED_ROOTS, FED_NC. An option that changes what a line holds — a
+# stage, a tag, a format — makes its output something other than names.
+lsfiles_seg() {   # $1 first argument's index, $2 end, $3 cwd, $4 handed
+  local j="$1" end="$2" scwd="$3" w f endopts=0 names=1 nc=1 nps=0
+  FED_ROOTS=(); FED_NC=0; FED_UNKNOWN=0
+  [ -n "$4" ] && FED_UNKNOWN=1
+  while [ "$j" -lt "$end" ]; do
+    w="${WT[$j]}"; f="${WF[$j]}"; j=$((j + 1))
+    case "$f" in *E*|*c*) FED_UNKNOWN=1 ;; esac
+    case "$f" in *r*)
+      read_redir "$w"; [ -z "$RD_TGT" ] && j=$((j + 1))
+      continue ;;
+    esac
+    if [ "$endopts" = 0 ]; then
+      case "$w" in
+        --) endopts=1; continue ;;
+        -x|-X|--exclude|--exclude-from|--exclude-per-directory) j=$((j + 1)); continue ;;
+        --full-name|--with-tree*|--recurse-submodules) FED_UNKNOWN=1; continue ;;
+        -c|-d|-m|-o|-i|-k|-z|--cached|--deleted|--modified|--others|--ignored|--killed|--exclude-standard|--directory|--no-empty-directory|--error-unmatch|--sparse|--deduplicate|--exclude=*|--exclude-from=*|--exclude-per-directory=*) continue ;;
+        -*) names=0; continue ;;
+      esac
+    fi
+    nps=$((nps + 1))
+    case "$w" in :*) FED_UNKNOWN=1; continue ;; esac
+    noncode_test "$w" || nc=0
+    find_root "$w" "$f" "$scwd"
+  done
+  if [ "$nps" = 0 ]; then nc=0; find_root . "" "$scwd"; fi
+  FED_NC="$nc"
+  if [ "$names" = 1 ]; then SEG_KIND=find; else SEG_KIND=other; fi
 }
 
 # Steps $i past a launcher's options; $1 lists those that take an argument.
@@ -764,13 +982,36 @@ skip_opts() {
   done
 }
 
+# Does any word in WT/WF[$1 .. $2-1] point stdin somewhere: a file, a here-doc,
+# a duplicated descriptor, or a redirection it cannot read?
+stdin_redirected() {
+  local k="$1"
+  while [ "$k" -lt "$2" ]; do
+    case "${WF[$k]}" in *r*)
+      read_redir "${WT[$k]}"
+      case "$RD_KIND" in in|doc|dup|bad) return 0 ;; esac ;;
+    esac
+    k=$((k + 1))
+  done
+  return 1
+}
+
+# A command whose program is an expansion (`$RG x src`, `$(which grep) …`):
+# what runs cannot be read, so if the command names a search tool anywhere,
+# that search is one the gate cannot place.
+unreadable_run() {
+  [[ $STRIPPED =~ $TOOL_WORD_RE ]] || return 0
+  SEARCHES=$((SEARCHES + 1)); GATE=1; SEG_KIND=search
+}
+
 # The command in WT/WF[$1 .. $2-1]: steps over assignments, keywords,
 # redirections and launchers to the command they run. $3 its cwd, $4 1 when its
 # stdin is a pipe, $5/$6 the names it is handed (see search_seg), $7 1 for a
-# command the shell runs itself (where cd and a pipeline's find count).
+# command the shell runs itself (where cd, a compound's depth and a pipeline's
+# lister count).
 cmd_walk() {
-  local i="$1" end="$2" scwd="$3" piped="$4" fed="$5" ph="$6" top="$7" w f c xph
-  local pre_in="" pre_in_f="" pre_doc=0
+  local i="$1" end="$2" scwd="$3" piped="$4" fed="$5" ph="$6" top="$7" w f c k xph xin moved=""
+  local pre_in="" pre_in_f="" pre_doc=0 txt
   while [ "$i" -lt "$end" ]; do
     w="${WT[$i]}"; f="${WF[$i]}"
     case "$f" in *r*)
@@ -778,17 +1019,26 @@ cmd_walk() {
       case "$RD_KIND" in
         in) if [ -n "$RD_TGT" ]; then pre_in="$RD_TGT"; pre_in_f="$f"
             else pre_in="${WT[$((i + 1))]}"; pre_in_f="${WF[$((i + 1))]}"; fi ;;
-        doc) pre_doc=1 ;;
+        doc|dup) pre_doc=1 ;;
       esac
       if [ -z "$RD_TGT" ]; then i=$((i + 2)); else i=$((i + 1)); fi
       continue ;;
     esac
     case "$f" in *q*) ;; *)
       case "$w" in
-        '!'|'{'|'}'|if|then|else|elif|do|while|until|fi|done|esac|time) i=$((i + 1)); continue ;;
+        # A compound's body may run once, many times or never: a cd inside it
+        # leaves the cwd unknown (cd_seg).
+        if|while|until|'{') [ "$top" = 1 ] && COMPOUND=$((COMPOUND + 1)); i=$((i + 1)); continue ;;
+        fi|done|esac|'}')
+          [ "$top" = 1 ] && [ "$COMPOUND" -gt 0 ] && COMPOUND=$((COMPOUND - 1))
+          i=$((i + 1)); continue ;;
+        for|select|case) [ "$top" = 1 ] && COMPOUND=$((COMPOUND + 1)); return 0 ;;
+        function) i=$((i + 2)); continue ;;
+        '!'|then|else|elif|do|time) i=$((i + 1)); continue ;;
       esac ;;
     esac
     if [[ $w =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then i=$((i + 1)); continue; fi
+    case "$f" in *[Eec]*) unreadable_run; return 0 ;; esac
     c="${w##*/}"
     case "$c" in
       grep|egrep|fgrep|rg|ag|ack)
@@ -799,7 +1049,7 @@ cmd_walk() {
         while [ "$i" -lt "$end" ]; do
           w="${WT[$i]}"
           case "$w" in
-            -C) abs_dir "${WT[$((i + 1))]}" "${WF[$((i + 1))]}" "$scwd"; scwd="$ABS"; i=$((i + 2)) ;;
+            -C) abs_dir "${WT[$((i + 1))]}" "${WF[$((i + 1))]}" "$scwd"; scwd="$ABS"; moved=1; i=$((i + 2)) ;;
             -c|--namespace|--config-env|--super-prefix|--exec-path) i=$((i + 2)) ;;
             --git-dir|--work-tree) scwd=""; i=$((i + 2)) ;;
             --git-dir=*|--work-tree=*) scwd=""; i=$((i + 1)) ;;
@@ -807,12 +1057,15 @@ cmd_walk() {
             *) break ;;
           esac
         done
-        [ "$i" -lt "$end" ] && [ "${WT[$i]}" = grep ] &&
-          search_seg git-grep $((i + 1)) "$end" "$scwd" "$piped" "$fed" "$ph"
+        [ "$i" -lt "$end" ] || return 0
+        case "${WT[$i]}" in
+          grep) search_seg git-grep $((i + 1)) "$end" "$scwd" "$piped" "$fed" "$ph" ;;
+          # Names relative to another directory than the shell's: unknown.
+          ls-files) [ "$top" = 1 ] && lsfiles_seg $((i + 1)) "$end" "$scwd" "$fed$moved" ;;
+        esac
         return 0 ;;
       xargs)
-        i=$((i + 1)); xph=""
-        local xin=""
+        i=$((i + 1)); xph=""; xin=""
         while [ "$i" -lt "$end" ]; do
           w="${WT[$i]}"
           case "$w" in
@@ -827,9 +1080,11 @@ cmd_walk() {
             *) break ;;
           esac
         done
-        # Its names come from a find earlier in this pipeline, or from anywhere.
-        if [ "$piped" = 1 ] && [ "$PF_OK" = 1 ] && [ -z "$xin" ] && [ -z "$pre_in" ]; then
-          FED_ROOTS=("${PF_ROOTS[@]}"); FED_SCOPE=("${PF_SCOPE[@]}"); FED_UNKNOWN="$PF_UNKNOWN"
+        # Its names come from a lister earlier in this pipeline — and only when
+        # nothing points its stdin elsewhere — or from anywhere.
+        if [ "$piped" = 1 ] && [ "$PF_OK" = 1 ] && [ -z "$xin" ] && [ -z "$pre_in" ] &&
+           [ "$pre_doc" = 0 ] && ! stdin_redirected "$i" "$end"; then
+          FED_ROOTS=("${PF_ROOTS[@]}"); FED_NC="$PF_NC"; FED_UNKNOWN="$PF_UNKNOWN"
           if [ -n "$xph" ]; then fed=ph; ph="$xph"; else fed=fed; ph=""; fi
         else
           fed=unknown; ph="$xph"
@@ -837,7 +1092,7 @@ cmd_walk() {
         piped=0; pre_in=""; pre_doc=0
         continue ;;
       find)
-        if [ "$top" = 1 ]; then find_seg $((i + 1)) "$end" "$scwd"; return 0; fi
+        if [ "$top" = 1 ]; then find_seg $((i + 1)) "$end" "$scwd" "$fed"; return 0; fi
         break ;;
       cd|pushd)
         [ "$top" = 1 ] && cd_seg $((i + 1)) "$end"
@@ -852,8 +1107,8 @@ cmd_walk() {
         while [ "$i" -lt "$end" ]; do
           w="${WT[$i]}"
           case "$w" in
-            -C|--chdir) abs_dir "${WT[$((i + 1))]}" "${WF[$((i + 1))]}" "$scwd"; scwd="$ABS"; i=$((i + 2)) ;;
-            --chdir=*) abs_dir "${w#*=}" "${WF[$i]}" "$scwd"; scwd="$ABS"; i=$((i + 1)) ;;
+            -C|--chdir) abs_dir "${WT[$((i + 1))]}" "${WF[$((i + 1))]}" "$scwd"; scwd="$ABS"; moved=1; i=$((i + 2)) ;;
+            --chdir=*) abs_dir "${w#*=}" "${WF[$i]}" "$scwd"; scwd="$ABS"; moved=1; i=$((i + 1)) ;;
             -u|--unset|-P|-S|--split-string) i=$((i + 2)) ;;
             -*) i=$((i + 1)) ;;
             *=*) i=$((i + 1)) ;;
@@ -884,7 +1139,42 @@ cmd_walk() {
         i=$((i + 1))                            # the duration
         continue ;;
       nohup|builtin) i=$((i + 1)); continue ;;
-      head|tail|sort|uniq) SEG_KIND=pass; return 0 ;;
+      # `sh -c SCRIPT`: the script is a command text of its own. One with no
+      # -c reads a file or stdin — a here-doc the tokenizer already handed on.
+      sh|bash|zsh|dash|ksh)
+        i=$((i + 1)); k=0
+        while [ "$i" -lt "$end" ]; do
+          w="${WT[$i]}"
+          case "$w" in
+            -o|+o|-O|+O|--rcfile|--init-file) i=$((i + 2)) ;;
+            --*) i=$((i + 1)) ;;
+            -*c*) k=1; i=$((i + 1)) ;;
+            [-+]*) i=$((i + 1)) ;;
+            *) break ;;
+          esac
+        done
+        [ "$k" = 1 ] && [ "$i" -lt "$end" ] || return 0
+        case "${WF[$i]}" in *[Ec]*) unreadable_run; return 0 ;; esac
+        run_nested "${WT[$i]}" "$scwd" "$ph"
+        return 0 ;;
+      eval)
+        i=$((i + 1)); txt=""
+        while [ "$i" -lt "$end" ]; do
+          case "${WF[$i]}" in *r*) ;; *) txt="$txt ${WT[$i]}" ;; esac
+          i=$((i + 1))
+        done
+        run_nested "$txt" "$scwd" "$ph"
+        return 0 ;;
+      # Passes its input on, unchanged or cut, only when it reads nothing else:
+      # every word an option or a count.
+      head|tail|sort|uniq)
+        k=$((i + 1))
+        while [ "$k" -lt "$end" ]; do
+          case "${WF[$k]}" in *r*) return 0 ;; esac
+          case "${WT[$k]}" in -*) ;; ''|*[!0-9]*) return 0 ;; esac
+          k=$((k + 1))
+        done
+        SEG_KIND=pass; return 0 ;;
       echo|printf|man|which|type|whereis|whatis|apropos|info|tldr|help|true|false|:) return 0 ;;
       *) break ;;
     esac
@@ -903,10 +1193,12 @@ cmd_walk() {
 }
 
 # `cd DIR` moves the cwd later commands search from — but only where it runs
-# unconditionally in this shell. After `a && cd x`, `cd x || …`, `… | cd x` or
-# `cd x &`, the cwd is one of two places (or a subshell's), so it is unknown.
+# unconditionally in this shell. After `a && cd x`, `cd x || …`, `… | cd x`,
+# `cd x &` or inside an if, a loop, a case or a function, the cwd is one of two
+# places (or a subshell's), so it is unknown.
 cd_seg() {   # $1 first argument's index, $2 end
   local i="$1" end="$2" w f
+  [ "$COMPOUND" -gt 0 ] && { EFF_CWD=""; return 0; }
   case "$SEG_PREV" in a|o|'|') EFF_CWD=""; return 0 ;; esac
   case "$SEG_NEXT" in '|'|o|'&') EFF_CWD=""; return 0 ;; esac
   while [ "$i" -lt "$end" ]; do
@@ -920,39 +1212,66 @@ cd_seg() {   # $1 first argument's index, $2 end
   return 0
 }
 
-# One command, between the separators $1 (before) and $2 (after).
+# One command, between the separators $1 (before) and $2 (after). Its nested
+# texts run first — a substitution before the command it sits in, a here-doc
+# as that command's script.
 seg_run() {
-  local n="${#WT[@]}" j=0 piped=0
+  local n="${#WT[@]}" piped=0 t
+  local -a nest
   [ "$1" = '|' ] && piped=1
   [ "$piped" = 1 ] || PF_OK=0
+  if [ "${#NEST[@]}" -gt 0 ]; then
+    nest=("${NEST[@]}")
+    for t in "${nest[@]}"; do run_nested "$t" "$EFF_CWD" ""; done
+  fi
   [ "$n" -gt 0 ] || return 0
   SEG_KIND=other; SEG_PREV="$1"; SEG_NEXT="$2"
-  # A command substitution that runs a search: a search the gate cannot place.
-  while [ "$j" -lt "$n" ]; do
-    case "${WF[$j]}" in *c*)
-      if [[ ${WT[$j]} =~ $TOOL_WORD_RE ]]; then SEARCHES=$((SEARCHES + 1)); GATE=1; PF_OK=0; return 0; fi ;;
-    esac
-    j=$((j + 1))
-  done
   cmd_walk 0 "$n" "$EFF_CWD" "$piped" "" "" 1
   case "$SEG_KIND" in
-    find) PF_OK=1; PF_ROOTS=("${FED_ROOTS[@]}"); PF_SCOPE=("${FED_SCOPE[@]}"); PF_UNKNOWN="$FED_UNKNOWN" ;;
+    find) PF_OK=1; PF_ROOTS=("${FED_ROOTS[@]}"); PF_NC="$FED_NC"; PF_UNKNOWN="$FED_UNKNOWN" ;;
     filter|pass) ;;
     *) PF_OK=0 ;;
   esac
 }
 
-parse_bash() {
+# Reads a nested command text $1 in its own right, from the cwd $2, and puts
+# the enclosing command's state back after. $3 a placeholder an enclosing find
+# or xargs substitutes into it. Past six levels it stops reading and, if the
+# command names a search tool anywhere, gates.
+run_nested() {
+  local -a sw sf sn spr sfr
+  local se="$EFF_CWD" sc="$COMPOUND" sp="$SEG_PREV" sx="$SEG_NEXT" sk="$SEG_KIND"
+  local sok="$PF_OK" snc="$PF_NC" sun="$PF_UNKNOWN" sfn="$FED_NC" sfu="$FED_UNKNOWN" sph="$NEST_PH"
+  sw=("${WT[@]}"); sf=("${WF[@]}"); sn=("${NEST[@]}")
+  spr=("${PF_ROOTS[@]}"); sfr=("${FED_ROOTS[@]}")
+  NEST_DEPTH=$((NEST_DEPTH + 1))
+  if [ "$NEST_DEPTH" -gt 6 ]; then
+    unreadable_run
+  else
+    [ -n "$3" ] && NEST_PH="$3"
+    COMPOUND=0; PF_OK=0
+    parse_text "$1" "$2"
+  fi
+  NEST_DEPTH=$((NEST_DEPTH - 1))
+  WT=("${sw[@]}"); WF=("${sf[@]}"); NEST=("${sn[@]}")
+  PF_ROOTS=("${spr[@]}"); FED_ROOTS=("${sfr[@]}")
+  EFF_CWD="$se"; COMPOUND="$sc"; SEG_PREV="$sp"; SEG_NEXT="$sx"; SEG_KIND="$sk"
+  PF_OK="$sok"; PF_NC="$snc"; PF_UNKNOWN="$sun"; FED_NC="$sfn"; FED_UNKNOWN="$sfu"; NEST_PH="$sph"
+}
+
+# A command text $1, run from the cwd $2: its commands, one seg_run each.
+parse_text() {
   local line s n prev=';'
   local -a stack
   stack=()
-  EFF_CWD="$CWD"
+  EFF_CWD="$2"
+  WT=(); WF=(); NEST=()
   while IFS= read -r line; do
     case "$line" in
       $'\036'*)
         s="${line#?}"
         seg_run "$prev" "$s"
-        WT=(); WF=()
+        WT=(); WF=(); NEST=()
         case "$s" in
           '(') stack+=("$EFF_CWD") ;;
           ')')
@@ -964,12 +1283,37 @@ parse_bash() {
             fi ;;
         esac
         prev="$s" ;;
+      $'\035'*) s="${line#?}"; NEST+=("${s//$'\034'/$'\n'}") ;;
       *) WF+=("${line%%$'\037'*}"); WT+=("${line#*$'\037'}") ;;
     esac
   done <<EOF
-$(printf '%s' "$CMD" | awk "$SHELL_WORDS_AWK")
+$(printf '%s' "$1" | awk "$SHELL_WORDS_AWK")
 EOF
   seg_run "$prev" ';'
+}
+
+# The first path-like word of the command, quoted strings removed: what an
+# allow that judged nothing kicks an index for, as it always has.
+first_path_token() {
+  local tok
+  for tok in $1; do
+    case "$tok" in
+      -*) continue ;;
+      *=*) continue ;;
+      /*|./*|../*|"~"/*) printf '%s' "$tok"; return 0 ;;
+      */*) printf '%s' "$tok"; return 0 ;;
+    esac
+  done
+  return 0
+}
+kick_bash() {
+  local p="$KICK_PATH"
+  if [ -z "$p" ]; then
+    set -f
+    p="$(first_path_token "$(printf '%s' "$CMD" | sed -E "s/'[^']*'//g; s/\"[^\"]*\"//g")")"
+    set +f
+  fi
+  kick_if_unindexed "${p:-$CWD}"
 }
 
 case "$TOOL" in
@@ -977,22 +1321,17 @@ case "$TOOL" in
     GLOB="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.glob // empty' 2>/dev/null)"
     GTYPE="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.type // empty' 2>/dev/null)"
     GPATH="$(printf '%s' "$PAYLOAD" | jq -r '.tool_input.path // empty' 2>/dev/null)"
-    scoped_noncode=0
-    scoped_code=0
-    if [ -n "$GTYPE" ]; then
-      if printf '%s' "$GTYPE" | grep -Eiq "$CODE_TYPE_RE"; then scoped_code=1; else scoped_noncode=1; fi
-    fi
-    if [ -n "$GLOB" ]; then
-      printf '%s' "$GLOB" | grep -Eiq "$NONCODE_RE" && scoped_noncode=1
-      printf '%s' "$GLOB" | grep -Eiq "$CODE_RE" && scoped_code=1
-    fi
-    if [ -n "$GPATH" ] && printf '%s' "$GPATH" | grep -Eiq "$NONCODE_RE"; then scoped_noncode=1; fi
+    SC_NC=0; SC_C=0
+    [ -n "$GTYPE" ] && scope_type "$GTYPE"
+    [ -n "$GLOB" ] && scope_word "$GLOB"
+    abs_dir "${GPATH:-.}" t "$CWD"
+    GABS="$ABS"
+    [ -n "$GPATH" ] && noncode_file "$GPATH" "$GABS" && SC_NC=$((SC_NC + 1))
     # Allow when clearly scoped to non-code; otherwise judge where it searches.
-    if [ "$scoped_noncode" = "1" ] && [ "$scoped_code" = "0" ]; then
+    if [ "$SC_NC" -gt 0 ] && [ "$SC_C" = 0 ]; then
       kick_if_unindexed "${GPATH:-$CWD}"; exit 0
     fi
-    abs_dir "${GPATH:-.}" t "$CWD"
-    [ -n "$ABS" ] && judge_abs "$ABS" && exit 0
+    [ -n "$GABS" ] && judge_abs "$GABS" && exit 0
     emit_deny "$GREP_MSG"
     ;;
   Glob)
@@ -1008,6 +1347,8 @@ case "$TOOL" in
     # The pattern's literal leading directories (`node_modules/x/**/*.js` ->
     # `node_modules/x`) are the tree it can match in.
     prefix="$(printf '%s' "$GP" | sed -E 's#(^|/)[^/]*[][*?{}].*$##')"
+    # A `..` past the first wildcard climbs out of that tree to anywhere.
+    case "/${GP#"$prefix"}/" in */../*) emit_deny "$GLOB_MSG" ;; esac
     case "$prefix" in
       /*) ABS="$prefix" ;;
       '') ABS="$base" ;;
@@ -1021,19 +1362,20 @@ case "$TOOL" in
     [ -n "$CMD" ] || exit 0
     # Does the command run a search tool against FILES? Read it as shell words:
     # a tool word at a command position — after a launcher (xargs, command, git,
-    # env), inside a find -exec, or in an unquoted $( ) — is a search; one
-    # quoted inside an argument (`git commit -m "…grep…"`) is not, and neither
-    # is a grep that only filters piped input (`ps … | grep x | grep -v grep`).
-    case "$CMD" in
-      *grep*|*rg*|*ag*|*ack*) parse_bash ;;
-    esac
-    if [ "$SEARCHES" = 0 ]; then kick_if_unindexed "$CWD"; exit 0; fi
+    # env), inside a find -exec, a substitution, a here-doc fed to a shell or a
+    # `sh -c` script — is a search; one quoted inside an argument (`git commit
+    # -m "…grep…"`) is not, and neither is a grep that only filters piped input
+    # (`ps … | grep x | grep -v grep`). Only a command that names a tool at all,
+    # quotes and escapes removed (`g''rep`, `gr\ep`), is read.
+    STRIPPED="${CMD//\\/}"; STRIPPED="${STRIPPED//\'/}"; STRIPPED="${STRIPPED//\"/}"
+    [[ $STRIPPED =~ $TOOL_WORD_RE ]] && parse_text "$CMD" "$CWD"
+    if [ "$SEARCHES" = 0 ]; then kick_bash; exit 0; fi
     [ "$GATE" = 1 ] && deny_or_ask "$GREP_MSG"
-    # Every search scoped to non-code by what it names: allowed.
-    if [ "${#TARGETS[@]}" = 0 ]; then kick_if_unindexed "$CWD"; exit 0; fi
     for t in "${TARGETS[@]}"; do
       judge_abs "$t" || deny_or_ask "$GREP_MSG"
     done
+    # Every search scoped to non-code, or reaching only what Cortex never indexed.
+    kick_bash
     exit 0
     ;;
 esac
