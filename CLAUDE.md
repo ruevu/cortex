@@ -38,8 +38,10 @@ back empty: `search_graph`/`trace_path`/`get_code_snippet` → `search_code`
 absent: the graph holds named definitions, and a shape it carries no node
 for reads exactly like one that does not exist, so `search_code` is the
 next call. Fall back to `Grep`/`Glob`/`Read` only when the target is a
-non-code file (config, JSON, Markdown, log) or you need a regex feature
-`search_code` doesn't support.
+non-code file (config, JSON, Markdown, log), code Cortex never indexed
+(`node_modules/<pkg>`, build output, anything gitignored or hidden —
+`search_code` cannot reach it either; give grep that directory as its path
+argument), or you need a regex feature `search_code` doesn't support.
 
 An empty result is **not** a staleness signal — staleness has its own, the
 `⚠ cortex freshness` line (see below). With no such line the graph considers
@@ -57,6 +59,35 @@ re-issue with. Non-code-scoped searches, pipe filters (`ps aux | grep node`),
 and searches whose **target repo** is unindexed pass through — the gate keys
 on the search target, not the cwd, and an unindexed sibling repo triggers a
 detached background `cortex index` for it (opt out: `CORTEX_AUTO_INDEX=0`).
+Inside an indexed repo the gate also judges **each path the search names**:
+one that is gitignored, hidden (a dot-path, which `search_code`'s ripgrep
+skips), or under which the graph holds no file (the indexer's skip-list, a
+`.cortexignore`), passes — `node_modules/<pkg>`, `out/` and vendored trees are
+greppable, because `search_code` cannot reach them. A search is denied when any
+place it can reach is indexed code, and **what the gate cannot read, it gates**
+wherever the cwd (or the cwd the search ran from) is in an indexed checkout:
+an unquoted variable or `$( )` anywhere in the search, a program run from an
+expansion (`$RG x src`), a launcher that moves the search (`git -C`, `env -C`),
+an `xargs` not fed by a lister it judged, a `cd` that may not have run (after
+`&&`/`||`, inside an `if` or a loop), a script a shell runs that it cannot read
+(`… | bash`), a quote that never closes, an empty graph or a WAL it could not
+read. In an unindexed checkout or no repo at all, such a search passes. A
+directory that holds an indexed checkout or a symlink into indexed code (a
+workspace package under `node_modules`) within three levels is denied
+wherever the search runs, and a path that climbs (`*/../..`, `{pkg,..}`, `.*`)
+is judged at the highest directory it can reach. Nested commands are read in
+their own right — a `$( )`, a here-doc piped into a shell, a `sh -c` script,
+`env -S`, `watch`, an `eval`, a `trap` action, `flock -c`, a script file
+`bash` or `source` runs, a function body (a later `cd` gates, since a call
+from there searches elsewhere) — while a here-doc written to a file, a commit
+or a non-shell pipe is data, and so is any quoted argument (a sed address, a
+PR body). A search is judged by what it walks: `rg x < /dev/null` walks the
+cwd. Scope comes from what the search names — a non-code file operand, a
+`--glob`/`--include` or a known non-code `--type` over a directory (never over
+a file named outright; several globs are a union, a brace group counts by
+every word, `*.conf*` is not non-code, `--type-add` makes every type code), a
+feeding lister whose own scope is non-code (`find -name`, `rg --files -g`,
+`ls *.md`) — not from anywhere in the command line.
 The `cortex:grep-ok` token no longer authorizes: it returns `ask`, so **the
 user** approves a raw grep, never the agent itself. Denial text never mentions
 the token — advertising the bypass at the moment of denial is what taught the
@@ -78,7 +109,10 @@ index, an agent in a fresh worktree would have *neither* a working read nor a
 permitted search. Gate scoping and strict reads must therefore stay on the
 same axis: change one and you must change the other.
 
-Degrade-safe (any hook failure allows); loads at session start. Rationale:
+Degrade-safe where it cannot run at all — no `jq`, no payload, an unindexed
+repo, a command that runs no search tool: it allows. Fail-closed where it can:
+a search it could not read on an indexed repo is denied, as every unscoped
+search was before targets were judged. Loads at session start. Rationale:
 decisions `D-sq61`, `D-mmtb`, `D-7ca7` (and `D-b248`, superseded by the
 two-axis model — see
 [graph-storage.md](docs/architecture/graph-storage.md#two-axes)).

@@ -318,8 +318,10 @@ came back empty:
      definitions, so a shape it carries no node for reads exactly like a
      symbol that does not exist. search_code searches the same indexed
      tree as text and still annotates each hit with its enclosing symbol.
-  3. Grep/Glob/Read only for non-code files (configs, docs, JSON), or a
-     regex feature search_code lacks.
+  3. Grep/Glob/Read only for non-code files (configs, docs, JSON), code
+     search_code cannot see (node_modules/<pkg>, build output, anything
+     gitignored or hidden — give grep that directory as its path argument
+     and it passes), or a regex feature search_code lacks.
 
 An empty result is NOT a staleness signal. Staleness has its own signal:
 a "⚠ cortex freshness" line on the response. Without one the graph
