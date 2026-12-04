@@ -916,7 +916,7 @@ describe("prefer-cortex.sh — reads nested commands, and trusts no input it did
   it("gates a find whose roots xargs supplies", () => {
     const loose = scratch(join(tmpdir(), "cortex-loose-xfind-"));
     writeFileSync(join(loose, "dirs.abs"), `${join(repo, "src")}\n`);
-    expect(bash("cat dirs.abs | xargs -I@ find @ -name '*.ts' -exec grep -n needle {} +", loose)).toBe("deny");
+    expect(bash(`cat ${loose}/dirs.abs | xargs -I@ find @ -name '*.ts' -exec grep -n needle {} +`)).toBe("deny");
   });
 
   it("gates git grep pathspec magic that reaches the top of the tree", () => {
@@ -1068,11 +1068,22 @@ describe("prefer-cortex.sh — judges what actually runs, not what it reads like
     // Its own fixture: the link would make every later node_modules search deny.
     const { repo } = graphRepo();
     symlinkSync("../src/a.ts", join(repo, "node_modules", "link.ts"));
+    // The test's own PATH, first match wins, minus realpath — so jq, git and
+    // sqlite3 resolve wherever this machine keeps them. Names are tracked in a
+    // set: a dangling link reads as absent to existsSync, and /bin may be
+    // /usr/bin.
     const shim = scratch(join(tmpdir(), "cortex-no-realpath-"));
-    for (const dir of ["/bin", "/usr/bin", "/usr/sbin", "/opt/homebrew/bin"]) {
-      if (!existsSync(dir)) continue;
-      for (const name of readdirSync(dir)) {
-        if (name === "realpath" || existsSync(join(shim, name))) continue;
+    const linked = new Set<string>();
+    for (const dir of (process.env.PATH ?? "").split(":")) {
+      let names: string[];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (name === "realpath" || linked.has(name)) continue;
+        linked.add(name);
         symlinkSync(join(dir, name), join(shim, name));
       }
     }
@@ -1106,5 +1117,130 @@ describe("prefer-cortex.sh — judges what actually runs, not what it reads like
     expect(bash("env -S 'grep -rn needle src'")).toBe("deny");
     expect(bash("env -S 'rg needle node_modules/pkg'")).toBe("allow");
     expect(bash("watch 'grep -rn needle src'")).toBe("deny");
+  });
+});
+
+describe("prefer-cortex.sh — gates only where indexed code is, and reads only what runs", () => {
+  const { repo } = graphRepo();
+  const bash = (command: string, cwd = repo) => decide(repo, "Bash", { command }, cwd);
+  writeFileSync(join(repo, "notes.txt"), "needle\n");
+  writeFileSync(join(repo, "README.md"), "needle\n");
+  writeFileSync(join(repo, "list"), "src/a.ts\n");
+
+  it("lets a search it cannot place through where nothing is indexed", () => {
+    const plain = unindexedRepo();
+    const nowhere = scratch(join(tmpdir(), "cortex-norepo-"));
+    for (const cwd of [plain, nowhere]) {
+      mkdirSync(join(cwd, "src"), { recursive: true });
+      writeFileSync(join(cwd, "src", "a.ts"), "needle\n");
+      expect(bash('for f in *.ts; do grep -n x "$f"; done', cwd)).toBe("allow");
+      expect(bash("cat list | xargs grep x", cwd)).toBe("allow");
+      expect(bash("RG=rg; $RG x src", cwd)).toBe("allow");
+      expect(bash("cd src || exit 1; rg x .", cwd)).toBe("allow");
+      expect(decide(repo, "Grep", { pattern: "x", path: "~nobody/x" }, cwd)).toBe("allow");
+      expect(decide(repo, "Glob", { pattern: "node_modules/*/../../src/**/*.ts" }, cwd)).toBe("allow");
+    }
+    // Where indexed code is, the same shapes stay gated.
+    expect(bash('for f in *.ts; do grep -n x "$f"; done')).toBe("deny");
+    expect(bash("cat list | xargs grep x")).toBe("deny");
+    expect(decide(repo, "Grep", { pattern: "x", path: "~nobody/x" })).toBe("deny");
+    expect(decide(repo, "Glob", { pattern: "node_modules/*/../../src/**/*.ts" })).toBe("deny");
+  });
+
+  it("reads a quoted argument as data, unless a launcher runs it", () => {
+    expect(bash("sed -n '/grep foo/p' notes.txt")).toBe("allow");
+    expect(bash("awk '/grep x/ {print}' notes.txt")).toBe("allow");
+    expect(bash('gh pr create --title x --body "grep -rn foo now passes"')).toBe("allow");
+    expect(bash('python3 -c "grep = 1; print(grep)"')).toBe("allow");
+    expect(bash("jq -n --arg x \"grep -rn y\" '$x'")).toBe("allow");
+    expect(bash("flock /tmp/cortex-test.lock -c 'grep -rn needle src'")).toBe("deny");
+    expect(bash("flock /tmp/cortex-test.lock -c 'rg needle node_modules/pkg'")).toBe("allow");
+    // A -c past the lock file belongs to the command flock runs.
+    expect(bash("flock /tmp/cortex-test.lock rg -c needle src")).toBe("deny");
+    expect(bash("su -lc 'grep -rn needle src' root")).toBe("deny");
+    expect(bash("script -q -c 'grep -rn needle src' /dev/null")).toBe("deny");
+    expect(bash("script -q /dev/null grep -rn needle src")).toBe("deny");
+    expect(bash("trap 'grep -rn needle src' EXIT")).toBe("deny");
+    expect(bash("parallel 'grep -n needle {}' ::: src/a.ts")).toBe("deny");
+    expect(bash("sudo -i grep -rn needle node_modules/pkg")).toBe("deny");
+  });
+
+  it("takes the first operand for the pattern only until a -e or -f says otherwise", () => {
+    expect(bash("grep -rn src node_modules -e needle")).toBe("deny");
+    expect(bash("rg src node_modules --regexp needle")).toBe("deny");
+    expect(bash("cd node_modules && grep -rn ../src -e needle")).toBe("deny");
+    expect(bash("rg node_modules/pkg -e needle")).toBe("allow");
+  });
+
+  it("does not take a find's printed format for names", () => {
+    expect(bash("find node_modules -maxdepth 0 -fprintf /dev/stdout '../src\\n' | xargs grep -rn needle")).toBe("deny");
+    expect(bash("find node_modules -maxdepth 0 -fls /dev/stdout | xargs grep -rn needle")).toBe("deny");
+  });
+
+  it("counts a type as code once the command redefines types", () => {
+    expect(bash("rg --type-add 'md:*.ts' -t md needle src")).toBe("deny");
+    expect(bash("rg -t md --type-add=md:*.ts needle src")).toBe("deny");
+    expect(bash("RIPGREP_CONFIG_PATH=x.rc rg -t md needle src")).toBe("deny");
+    expect(bash("rg -t md needle src")).toBe("allow");
+  });
+
+  it("reads a here-doc as a script only when it is piped into a shell", () => {
+    expect(bash("cat <<'EOF' | tee notes.md\nFixes the grep gate\nEOF")).toBe("allow");
+    expect(bash("cat <<'EOF' | gh pr create --body-file -\nFixes the grep -rn src gate\nEOF")).toBe("allow");
+    expect(bash("cat <<EOF | bash\ngrep -rn needle src\nEOF")).toBe("deny");
+    // Not read as a script, but still a shell reading a pipe it cannot read.
+    expect(bash("cat <<EOF | sudo bash\ngrep -rn needle src\nEOF")).toBe("deny");
+  });
+
+  it("does not read a case pattern's ) as the end of a subshell", () => {
+    expect(bash("cd node_modules; (cd ..; case x in y) ;; esac; rg needle .)")).toBe("deny");
+    expect(bash("cd node_modules; (cd ..; x=$(case y in a) echo 1;; esac); rg needle .)")).toBe("deny");
+    expect(bash("case $1 in a) :;; esac; rg needle node_modules/pkg")).toBe("allow");
+    expect(bash("case $1 in grep) echo hi;; esac")).toBe("allow");
+  });
+
+  it("judges a function body from wherever it may be called", () => {
+    expect(bash("cd node_modules; f() { rg needle .; }; cd ..; f")).toBe("deny");
+    expect(bash("cd node_modules; f() ( rg needle . ); cd ..; f")).toBe("deny");
+    expect(bash("cd node_modules; eval 'f() { rg needle .; }'; cd ..; f")).toBe("deny");
+    expect(bash("cd node_modules; trap 'rg needle .' EXIT; cd ..")).toBe("deny");
+    // A cd inside a body happens at every call.
+    expect(bash("cd node_modules; f() { cd ..; }; f; rg needle .")).toBe("deny");
+    expect(bash("cd node_modules; function f { eval 'cd ..'; }; f; rg needle .")).toBe("deny");
+    // Called where it was defined, it searches what it names.
+    expect(bash("f() { rg needle node_modules/pkg; }; f")).toBe("allow");
+    expect(bash("f() { :; }; f; rg needle node_modules/pkg")).toBe("allow");
+  });
+
+  it("expands a brace group before judging a pattern, and follows a glob that climbs", () => {
+    expect(decide(repo, "Glob", { pattern: "src/**/*.{ts,tsx}" })).toBe("deny");
+    expect(decide(repo, "Glob", { pattern: "node_modules/{pkg,..}/src/**/*.ts" })).toBe("deny");
+    expect(decide(repo, "Glob", { pattern: "**/*.{md,json}" })).toBe("allow");
+    expect(decide(repo, "Glob", { pattern: "node_modules/pkg/**/*.{js,ts}" })).toBe("allow");
+    // `.*` globs to `..` as well.
+    expect(bash("rg needle node_modules/.*/src")).toBe("deny");
+  });
+
+  it("never counts a non-code extension followed by a wildcard as non-code", () => {
+    expect(bash("rg -g '*.conf*' needle src")).toBe("deny");
+    expect(bash("find src -name '*.conf*' | xargs grep needle")).toBe("deny");
+    expect(bash("grep -n needle src/*.conf*")).toBe("deny");
+    expect(decide(repo, "Grep", { pattern: "needle", glob: "*.conf*", path: "src" })).toBe("deny");
+  });
+
+  it("reads several include globs as the union they are", () => {
+    expect(bash("rg -g '*.md' -g '*' needle src")).toBe("deny");
+    expect(bash("rg -g '*.md' -g '*.{ts,tsx}' needle src")).toBe("deny");
+    expect(bash("rg -g '*.md' -g 'src/**' needle .")).toBe("deny");
+    expect(decide(repo, "Grep", { pattern: "needle", glob: "{*.md,src/**}" })).toBe("deny");
+    expect(bash("rg -g '*.md' -g '*.json' needle src")).toBe("allow");
+    expect(decide(repo, "Grep", { pattern: "needle", glob: "*.{md,json}", path: "src" })).toBe("allow");
+  });
+
+  it("takes a non-code-scoped -l, --files or ls for a lister", () => {
+    expect(bash("rg -l foo -g '*.json' | xargs grep -l bar")).toBe("allow");
+    expect(bash("rg --files -g '*.md' | xargs grep needle")).toBe("allow");
+    expect(bash("ls *.md | xargs grep needle")).toBe("allow");
+    expect(bash("ls src | xargs grep needle")).toBe("deny");
   });
 });

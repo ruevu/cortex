@@ -33,45 +33,62 @@ All notable changes to Cortex are documented here. The format follows
   unindexed checkout, gitignored, hidden (ripgrep skips dot-paths), or holding
   no file in the graph. A search over indexed code is denied as before,
   including one that names an unindexed path beside it.
-  - **What the gate cannot read, it gates.** An unquoted variable or `$( )`
-    anywhere in a search (it may split into extra paths), a program run from
-    an expansion (`RG=rg; $RG x src`), a launcher that moves the search
-    (`git -C`, `env -C`), git pathspec magic (`:/`), a placeholder that climbs
-    (`{}/../src`), a glob that climbs out with `..`, an `xargs` whose stdin is
-    not a judged `find` or `git ls-files` (a redirect, `head FILE`, a find
-    whose `-exec` prints, a `grep -o` that rewrites the names), a find whose
-    roots `xargs` supplies, a `cd` that may not have run (after `&&`/`||`,
-    inside a pipe, an `if`, a loop or a function) or one scoped to a `( )`
-    subshell that has ended, a brace expansion with a `..` in it, a grep whose
-    arguments all come from an expansion (`grep "${args[@]}"`), a script a
-    shell runs that the gate cannot read (`… | bash`, one the same command
-    writes), a quote that never closes, an empty graph, or a WAL it could not
-    read all resolve toward the denial. So does a directory that holds an
-    indexed checkout, or a symlink into indexed code (a workspace package under
-    `node_modules`) within three levels — found in batches, so a
-    `node_modules/.bin` of thousands of links cannot hide one — and, where no
-    `realpath` exists, a file symlink is followed by hand.
+  - **What the gate cannot read, it gates — where indexed code is.** An
+    unquoted variable or `$( )` anywhere in a search (it may split into extra
+    paths), a program run from an expansion (`RG=rg; $RG x src`), a launcher
+    that moves the search (`git -C`, `env -C`, `sudo -i`), git pathspec magic
+    (`:/`), a placeholder that climbs (`{}/../src`), an `xargs` whose stdin is
+    not a judged lister (a redirect, `head FILE`, a find whose `-exec` or
+    `-fprintf` prints, a `grep -o` that rewrites the names), a find whose roots
+    `xargs` supplies, a `cd` that may not have run (after `&&`/`||`, inside a
+    pipe, an `if` or a loop) or one scoped to a `( )` subshell that has ended,
+    a grep whose arguments all come from an expansion (`grep "${args[@]}"`), a
+    script a shell runs that the gate cannot read (`… | bash`, one the same
+    command writes), a quote that never closes, an empty graph, or a WAL it
+    could not read all resolve toward the denial when the cwd, or the cwd the
+    search ran from, is in an indexed checkout. In an unindexed checkout or
+    outside any repo such a search passes, as it always did. A directory that
+    holds an indexed checkout, or a symlink into indexed code (a workspace
+    package under `node_modules`), within three levels is denied wherever the
+    search runs — found in batches, so a `node_modules/.bin` of thousands of
+    links cannot hide one — and, where no `realpath` exists, a file symlink is
+    followed by hand.
+  - **A path that climbs is judged where it lands.** A glob or brace group
+    that climbs (`node_modules/*/../../src`, `node_modules/{pkg,..}`, and
+    `node_modules/.*/src`, since `.*` matches `..`) is judged at the highest
+    directory it can reach — in Bash and in the Glob tool alike.
   - **A search is judged by what it walks.** `rg x < /dev/null` and
     `grep -r x < file` walk the cwd, not the file on their stdin; only a
     non-recursive grep, or rg reading a regular file, searches stdin. A
     find `-exec` ends at `;` or at a `+` right after `{}`, as find ends it.
   - Bash commands are read as shell words: the pattern never counts as a path
-    (`grep -rn node_modules` searches the cwd), options that take an argument
-    are skipped with it, a quoted `<` or `>` is not a redirection, a glob
-    operand is judged by its literal directory, and a find `-exec`'s search is
-    judged by its own operands. A tool name written with escapes or empty
-    quotes (`gr\ep`, `g''rep`) is still a tool name.
+    (`grep -rn node_modules` searches the cwd) — until a `-e`, `-f` or
+    `--regexp` anywhere says the first operand was a path after all
+    (`grep -rn src node_modules -e x`). Options that take an argument are
+    skipped with it, a quoted `<` or `>` is not a redirection, a glob operand
+    is judged by its literal directory, a brace operand by each word it
+    expands to, and a find `-exec`'s search by its own operands. A `case`
+    pattern is neither a command nor the end of a subshell. A tool name
+    written with escapes or empty quotes (`gr\ep`, `g''rep`) is still a tool
+    name. A quoted argument is data — a sed address, a PR body, a Python
+    one-liner — never a command line, unless a launcher runs it.
   - **Nested commands are read, not gated on sight.** A `$( )` (also inside
-    double quotes, where 2.4.14 never looked), a `<( )`, a here-doc fed to a
-    shell, a `sh -c` script, `env -S`, `watch`, an `eval` and a script file a
-    shell or `source` runs (up to 16 KB) are each parsed as commands, so
-    `n=$(ps aux | grep node | wc -l)` passes and `echo "$(grep -rn x src)"` is
-    denied. An `eval` or a sourced file runs in this shell, so a `cd` inside it
-    carries over. A here-doc written to a file, to git or gh, or to another
-    language's interpreter is data — though an unquoted delimiter still runs
-    its substitutions, and those are read. A here-doc inside `$( )` (the
-    `git commit -m "$(cat <<'EOF' …)"` idiom) and an escaped quote inside
-    `$'…'` no longer throw the reader off the rest of the command.
+    double quotes, where 2.4.14 never looked), a `<( )`, a here-doc piped into
+    a shell, a `sh -c` script, `env -S`, `watch`, an `eval`, a `trap` action,
+    `flock`/`su`/`runuser`/`script -c`, a `parallel` template and a script
+    file a shell or `source` runs (up to 16 KB) are each parsed as commands,
+    so `n=$(ps aux | grep node | wc -l)` passes and `echo "$(grep -rn x src)"`
+    is denied. An `eval` or a sourced file runs in this shell, so a `cd` inside
+    it carries over. A function body is read where it is defined; once one
+    holding a search has been read, a later `cd` gates, since a call from
+    there searches elsewhere. A here-doc written to a file, to git or gh, to
+    another language's interpreter, or piped into anything but a shell
+    (`cat <<EOF | gh pr create --body-file -`) is data — though an unquoted
+    delimiter still runs its substitutions, and those are read. A here-doc
+    inside `$( )` (the `git commit -m "$(cat <<'EOF' …)"` idiom) and an
+    escaped quote inside `$'…'` no longer throw the reader off the rest of the
+    command. A search over ssh, docker, podman or kubectl is gated — a
+    container may mount this tree.
   - The graph is read with `mode=ro`, which sees a WAL that the MCP server
     holds open. Where macOS's `/usr/bin/sqlite3` refuses `mode=ro`, which it
     does when no `-shm` exists, the read falls back to `immutable=1` only if
@@ -92,7 +109,15 @@ All notable changes to Cortex are documented here. The format follows
   `find`'s `-name` tests count only when every `-o` alternative holds one that
   is not negated and comes before the alternative's first action; and `head`,
   `tail`, `sort` or `uniq` between a lister and `xargs` pass its names on only
-  when they cut whole lines (`head -c` does not).
+  when they cut whole lines (`head -c` does not). Include globs are a union,
+  so one that is not positively non-code (`*`, `src/**`) makes the search
+  code; a brace group counts by every word it stands for (`*.{ts,tsx}` is
+  code, `*.{md,json}` is not — in the Glob tool too); a non-code extension
+  followed by a wildcard (`*.conf*`, which matches `vite.config.ts`) is not
+  non-code; and once a command defines types (`--type-add`, `--type-clear`,
+  `RIPGREP_CONFIG_PATH=`), every `-t` counts as code. A search that lists
+  names (`rg -l`, `rg --files`) and `ls` are listers too: a non-code-scoped
+  one (`rg --files -g '*.md'`, `ls *.md`) feeds `xargs grep` as a find does.
 - **A grep that filters piped input is never a search** (T-1kpz):
   `ps -ax | grep -- '--plugin-dir' | grep -v grep` is allowed; a recursive
   grep fed by a pipe still searches its cwd and is judged.
