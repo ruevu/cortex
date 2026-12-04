@@ -68,15 +68,20 @@ place it can reach is indexed code, and **what the gate cannot read, it gates**:
 an unquoted variable or `$( )` anywhere in the search, a program run from an
 expansion (`$RG x src`), a launcher that moves the search (`git -C`, `env -C`),
 an `xargs` not fed by a `find`/`git ls-files` it judged, a `cd` that may not
-have run (after `&&`/`||`, inside an `if`, a loop or a function), a glob that
-climbs out with `..`, an empty graph, a WAL it could not read, or a directory
-that holds an indexed checkout or a symlink into indexed code (a workspace
-package under `node_modules`) within three levels. Nested commands are read in
-their own right — a `$( )`, a here-doc fed to a shell, a `sh -c` script, an
-`eval` — while a here-doc written to a file or a commit is data. Scope comes
-from what the search names — a non-code file operand, `--glob`/`--include`, a
-`--type` known to be non-code, a feeding `find` whose every alternative tests a
-non-code `-name` — not from anywhere in the command line.
+have run (after `&&`/`||`, inside an `if`, a loop or a function), a glob or
+brace expansion that climbs out with `..`, a script a shell runs that it cannot
+read (`… | bash`), a quote that never closes, an empty graph, a WAL it could
+not read, or a directory that holds an indexed checkout or a symlink into
+indexed code (a workspace package under `node_modules`) within three levels.
+Nested commands are read in their own right — a `$( )`, a here-doc fed to a
+shell, a `sh -c` script, `env -S`, `watch`, an `eval`, a script file `bash` or
+`source` runs — while a here-doc written to a file or a commit is data. A
+search is judged by what it walks: `rg x < /dev/null` walks the cwd. Scope
+comes from what the search names — a non-code file operand, a
+`--glob`/`--include` or a known non-code `--type` over a directory (never over
+a file named outright), a feeding `find` whose every alternative tests a
+non-code `-name` before its first action — not from anywhere in the command
+line.
 The `cortex:grep-ok` token no longer authorizes: it returns `ask`, so **the
 user** approves a raw grep, never the agent itself. Denial text never mentions
 the token — advertising the bypass at the moment of denial is what taught the

@@ -42,11 +42,19 @@ All notable changes to Cortex are documented here. The format follows
     whose `-exec` prints, a `grep -o` that rewrites the names), a find whose
     roots `xargs` supplies, a `cd` that may not have run (after `&&`/`||`,
     inside a pipe, an `if`, a loop or a function) or one scoped to a `( )`
-    subshell that has ended, an empty graph, or a WAL it could not read all
-    resolve toward the denial. So does a directory that holds an indexed
-    checkout, or a symlink into indexed code (a workspace package under
+    subshell that has ended, a brace expansion with a `..` in it, a grep whose
+    arguments all come from an expansion (`grep "${args[@]}"`), a script a
+    shell runs that the gate cannot read (`… | bash`, one the same command
+    writes), a quote that never closes, an empty graph, or a WAL it could not
+    read all resolve toward the denial. So does a directory that holds an
+    indexed checkout, or a symlink into indexed code (a workspace package under
     `node_modules`) within three levels — found in batches, so a
-    `node_modules/.bin` of thousands of links cannot hide one.
+    `node_modules/.bin` of thousands of links cannot hide one — and, where no
+    `realpath` exists, a file symlink is followed by hand.
+  - **A search is judged by what it walks.** `rg x < /dev/null` and
+    `grep -r x < file` walk the cwd, not the file on their stdin; only a
+    non-recursive grep, or rg reading a regular file, searches stdin. A
+    find `-exec` ends at `;` or at a `+` right after `{}`, as find ends it.
   - Bash commands are read as shell words: the pattern never counts as a path
     (`grep -rn node_modules` searches the cwd), options that take an argument
     are skipped with it, a quoted `<` or `>` is not a redirection, a glob
@@ -55,11 +63,15 @@ All notable changes to Cortex are documented here. The format follows
     quotes (`gr\ep`, `g''rep`) is still a tool name.
   - **Nested commands are read, not gated on sight.** A `$( )` (also inside
     double quotes, where 2.4.14 never looked), a `<( )`, a here-doc fed to a
-    shell, a `sh -c` script and an `eval` are each parsed as commands, so
+    shell, a `sh -c` script, `env -S`, `watch`, an `eval` and a script file a
+    shell or `source` runs (up to 16 KB) are each parsed as commands, so
     `n=$(ps aux | grep node | wc -l)` passes and `echo "$(grep -rn x src)"` is
-    denied. A here-doc written to a file, to git or gh, or to another
+    denied. An `eval` or a sourced file runs in this shell, so a `cd` inside it
+    carries over. A here-doc written to a file, to git or gh, or to another
     language's interpreter is data — though an unquoted delimiter still runs
-    its substitutions, and those are read.
+    its substitutions, and those are read. A here-doc inside `$( )` (the
+    `git commit -m "$(cat <<'EOF' …)"` idiom) and an escaped quote inside
+    `$'…'` no longer throw the reader off the rest of the command.
   - The graph is read with `mode=ro`, which sees a WAL that the MCP server
     holds open. Where macOS's `/usr/bin/sqlite3` refuses `mode=ro`, which it
     does when no `-shm` exists, the read falls back to `immutable=1` only if
@@ -75,8 +87,12 @@ All notable changes to Cortex are documented here. The format follows
   `src`), and only as a file (`package.json/../src` is judged). An excluding
   glob (`-g '!*.md'`) limits nothing; a file type counts as non-code only when
   it is a known non-code type (`-t md`), never an unknown one (`-t sh`, the
-  Grep tool's `type: "sh"`); a feeding `find`'s `-name` tests count only when
-  every `-o` alternative holds one that is not negated.
+  Grep tool's `type: "sh"`); a glob or type limits a directory's walk, never a
+  file named outright (`rg -g '*.md' x src/a.ts` searches `a.ts`); a feeding
+  `find`'s `-name` tests count only when every `-o` alternative holds one that
+  is not negated and comes before the alternative's first action; and `head`,
+  `tail`, `sort` or `uniq` between a lister and `xargs` pass its names on only
+  when they cut whole lines (`head -c` does not).
 - **A grep that filters piped input is never a search** (T-1kpz):
   `ps -ax | grep -- '--plugin-dir' | grep -v grep` is allowed; a recursive
   grep fed by a pipe still searches its cwd and is judged.
