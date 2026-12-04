@@ -18,6 +18,17 @@ All notable changes to Cortex are documented here. The format follows
 > [`ruevu/cortex-indexer`](https://github.com/ruevu/cortex-indexer) release and
 > stays as-is — it is not part of this repository's version line.
 
+## [2.4.16] — 2026-12-04
+
+### Fixed
+
+- **A test run no longer fills the system temp dir.** Tests made their
+  fixtures in the temp dir and most never removed them, so a full run left
+  about 230 directories behind. Each run now gets its own temp root, deleted
+  when the run ends. Each test file gets its own directory under it, deleted
+  when the file finishes. No test changed. Fixtures made under an explicit
+  `/tmp` are outside it, and still clean up after themselves.
+
 ## [2.4.15] — 2026-12-04
 
 ### Fixed
@@ -3370,6 +3381,7 @@ placement, record drawer for TODOs) are deferred to 0.8.5.
 - **Floating-entity placement** of post-reclamation residual nodes + aggregates.
 - **Record drawer adoption for TODOs** (the drawer already ships for decisions).
 
+[2.4.16]: https://github.com/ruevu/cortex/releases/tag/v2.4.16
 [2.4.15]: https://github.com/ruevu/cortex/releases/tag/v2.4.15
 [2.4.14]: https://github.com/ruevu/cortex/releases/tag/v2.4.14
 [2.4.13]: https://github.com/ruevu/cortex/releases/tag/v2.4.13
