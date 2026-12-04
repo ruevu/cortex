@@ -3,7 +3,11 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     globals: true,
-    globalSetup: ["./tests/mcp-contract/globalSetup.ts"],
+    // Each run gets a temp root, and each test file its own TMPDIR under it;
+    // both are deleted when they finish. The root's setup goes first, so the
+    // other global setups' fixtures land in it too.
+    globalSetup: ["./tests/isolate-tmpdir.global.ts", "./tests/mcp-contract/globalSetup.ts"],
+    setupFiles: ["./tests/isolate-tmpdir.ts"],
     env: {
       // Indexing provisions the frames venv on demand (ensureVenv). A test
       // suite must not spend minutes and a network doing that, and on a
