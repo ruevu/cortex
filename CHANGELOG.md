@@ -28,25 +28,38 @@ All notable changes to Cortex are documented here. The format follows
   vendored tree was denied, and the denial sent the agent to `search_code`,
   whose ripgrep walk honors `.gitignore` and could not see those paths either.
   The only remaining route was `cortex:grep-ok`, which interrupts the user. The
-  gate now resolves every path a search names and lets it through when all of
-  them lie outside the index: in no repo, in an unindexed checkout, gitignored,
-  or holding no file in the graph. A search over indexed code is denied as
-  before, including one that names an unindexed path beside it. A path the gate
-  cannot judge still counts as indexed.
-  - Bash searches are read positionally: a leading `cd` moves the working
-    directory instead of becoming the target, a pipe-fed or `xargs` search
-    takes its files from upstream (a `find`'s roots), redirections are skipped,
-    and the pattern never counts as a path, so `grep -rn node_modules` still
-    searches the cwd and is denied.
-  - A symlink is judged where it points: a workspace package linked under
-    `node_modules` is indexed code.
+  gate now resolves every place a search can reach and lets it through when
+  all of them lie outside what `search_code` can answer for: in no repo, in an
+  unindexed checkout, gitignored, hidden (ripgrep skips dot-paths), or holding
+  no file in the graph. A search over indexed code is denied as before,
+  including one that names an unindexed path beside it.
+  - **What the gate cannot read, it gates.** An operand that is a variable or
+    a `$( )`, a launcher that moves the search (`git -C`, `env -C`), an
+    `xargs` not fed by a `find` the gate judged, a `cd` that may not have run
+    (after `&&`/`||`, inside a pipe) or one scoped to a `( )` subshell that has
+    ended, an empty graph, or a WAL it could not read all resolve toward the
+    denial. So does a directory that holds an indexed checkout, or a symlink
+    into indexed code (a workspace package under `node_modules`), within three
+    levels.
+  - Bash commands are read as shell words: the pattern never counts as a path
+    (`grep -rn node_modules` searches the cwd), options that take an argument
+    are skipped with it, a quoted `<` or `>` is not a redirection, a glob
+    operand is judged by its literal directory, and a find `-exec`'s search is
+    judged by its own operands. Here-doc bodies are not read as commands.
   - The graph is read with `mode=ro`, which sees a WAL that the MCP server
     holds open. Where macOS's `/usr/bin/sqlite3` refuses `mode=ro`, which it
-    does when no `-shm` exists and the WAL is therefore checkpointed, the read
-    falls back to `immutable=1`. Without `sqlite3`, only the `.gitignore` test
-    applies.
+    does when no `-shm` exists, the read falls back to `immutable=1` only if
+    the WAL is empty. Paths match without case, so `src/A.TS` on a
+    case-insensitive volume finds `src/a.ts`. Without `sqlite3`, only the
+    `.gitignore` and hidden-path tests apply.
   - The denial text and the SessionStart ladder now say that unindexed code is
-    greppable.
+    greppable when named as the search's path argument.
+- **Non-code scope is read from what a search names**, not from anywhere in
+  the command. A redirect target (`grep -rn x src > /tmp/x.txt`) or an unrelated
+  file (`cat README.md && grep -rn x src`) no longer waves a code grep through.
+- **A grep that filters piped input is never a search** (T-1kpz):
+  `ps -ax | grep -- '--plugin-dir' | grep -v grep` is allowed; a recursive
+  grep fed by a pipe still searches its cwd and is judged.
 
 ## [2.4.14] — 2026-11-24
 

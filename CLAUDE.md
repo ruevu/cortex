@@ -39,8 +39,9 @@ absent: the graph holds named definitions, and a shape it carries no node
 for reads exactly like one that does not exist, so `search_code` is the
 next call. Fall back to `Grep`/`Glob`/`Read` only when the target is a
 non-code file (config, JSON, Markdown, log), code Cortex never indexed
-(`node_modules`, build output, anything gitignored — `search_code` cannot
-reach it either), or you need a regex feature `search_code` doesn't support.
+(`node_modules/<pkg>`, build output, anything gitignored or hidden —
+`search_code` cannot reach it either; give grep that directory as its path
+argument), or you need a regex feature `search_code` doesn't support.
 
 An empty result is **not** a staleness signal — staleness has its own, the
 `⚠ cortex freshness` line (see below). With no such line the graph considers
@@ -59,11 +60,18 @@ and searches whose **target repo** is unindexed pass through — the gate keys
 on the search target, not the cwd, and an unindexed sibling repo triggers a
 detached background `cortex index` for it (opt out: `CORTEX_AUTO_INDEX=0`).
 Inside an indexed repo the gate also judges **each path the search names**:
-one that is gitignored, or under which the graph holds no file (the indexer's
-skip-list, a `.cortexignore`, a hidden tool dir), passes — `node_modules`,
-`out/` and vendored trees are greppable, because neither the graph nor
-`search_code`'s ripgrep walk can see them. A search is denied only when some
-target is indexed code; a path the gate cannot judge counts as indexed.
+one that is gitignored, hidden (a dot-path, which `search_code`'s ripgrep
+skips), or under which the graph holds no file (the indexer's skip-list, a
+`.cortexignore`), passes — `node_modules/<pkg>`, `out/` and vendored trees are
+greppable, because `search_code` cannot reach them. A search is denied when any
+place it can reach is indexed code, and **what the gate cannot read, it gates**:
+a variable or `$( )` operand, a launcher that moves the search (`git -C`,
+`env -C`), an `xargs` not fed by a `find` it judged, a `cd` that may not have
+run, an empty graph, a WAL it could not read, or a directory that holds an
+indexed checkout or a symlink into indexed code (a workspace package under
+`node_modules`) within three levels. Scope comes from what the search names —
+its operands, `--glob`/`--include`/`--type`, a feeding `find`'s `-name` — not
+from anywhere in the command line.
 The `cortex:grep-ok` token no longer authorizes: it returns `ask`, so **the
 user** approves a raw grep, never the agent itself. Denial text never mentions
 the token — advertising the bypass at the moment of denial is what taught the

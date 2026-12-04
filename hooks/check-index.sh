@@ -319,9 +319,9 @@ came back empty:
      symbol that does not exist. search_code searches the same indexed
      tree as text and still annotates each hit with its enclosing symbol.
   3. Grep/Glob/Read only for non-code files (configs, docs, JSON), code
-     the index never took in (node_modules, build output, anything
-     gitignored — search_code cannot see it either; name that path and
-     grep passes), or a regex feature search_code lacks.
+     search_code cannot see (node_modules/<pkg>, build output, anything
+     gitignored or hidden — give grep that directory as its path argument
+     and it passes), or a regex feature search_code lacks.
 
 An empty result is NOT a staleness signal. Staleness has its own signal:
 a "⚠ cortex freshness" line on the response. Without one the graph

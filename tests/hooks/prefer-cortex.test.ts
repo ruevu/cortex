@@ -267,8 +267,11 @@ describe("prefer-cortex.sh — sibling auto-index", () => {
     // The invocation MUST be a form the real `cortex` CLI supports: `index . <path>`
     // (the `.` makes "index" the command and <path> the positional target).
     // Guards against re-introducing the non-existent `index repository --path=` form.
+    // Compared via realpath: the gate judges a target in its canonical form
+    // (macOS /var -> /private/var), the form git's --show-toplevel reports for
+    // a real repo too.
     const recordedArgs = readFileSync(`${marker}.args`, "utf-8").trim().split("\n");
-    expect(recordedArgs).toEqual(["index", ".", sibling]);
+    expect(recordedArgs).toEqual(["index", ".", realpathSync(sibling)]);
   });
 
   // Regression: a sibling under the SYSTEM temp dir (`/tmp` on Linux, where
@@ -665,6 +668,164 @@ describe("prefer-cortex.sh — indexed code stays gated", () => {
       expect(decide(live, "Bash", { command: "rg needle vendor" })).toBe("deny");
     } finally {
       store!.close();
+    }
+  });
+});
+
+// --- Review of #109: every construct the hook cannot read must gate -----------
+// The first cut of the per-target gate failed OPEN: a word it skipped, a launcher
+// option it ignored or a subshell it flattened turned into an allow. Each case
+// below was a deny on 2.4.14 and an allow on that cut, unless marked otherwise.
+// The rule they pin: the gate allows only when it has read the whole command and
+// every place it can search lies outside the index.
+describe("prefer-cortex.sh — fails closed on what it cannot read", () => {
+  const { repo } = graphRepo();
+  const bash = (command: string, cwd = repo) => decide(repo, "Bash", { command }, cwd);
+  const loose = mkdtempSync(join(tmpdir(), "cortex-loose-cwd-"));
+
+  it("gates a directory that contains an indexed checkout, though it is in no repo", () => {
+    expect(bash("grep -rn needle ..")).toBe("deny");
+    expect(bash(`rg needle ${join(repo, "..")}`)).toBe("deny");
+    expect(decide(repo, "Grep", { pattern: "needle", path: join(repo, "..") })).toBe("deny");
+  });
+
+  it("never reads a quoted < or > as a redirection", () => {
+    expect(bash('grep -rn "a->b" src out')).toBe("deny");
+    expect(bash("rg -n 'Map<string' src node_modules/pkg")).toBe("deny");
+    expect(bash('grep -rn "=>" node_modules/pkg')).toBe("allow");
+  });
+
+  it("gates a launcher that moves the search somewhere else (git -C)", () => {
+    expect(bash(`git -C ${repo} grep -n needle`, loose)).toBe("deny");
+  });
+
+  it("judges a glob operand by its literal directory, not by the cwd", () => {
+    expect(bash(`grep -n needle ${repo}/src/*.ts`, loose)).toBe("deny");
+    expect(bash("grep -n exports node_modules/pkg/*.js")).toBe("allow");
+  });
+
+  it("gates a shell expansion it cannot resolve", () => {
+    expect(bash("grep -rn needle $DIR")).toBe("deny");
+    expect(bash('grep -rn needle "$HOME/x"')).toBe("deny");
+  });
+
+  it("only trusts xargs input that a judged find produced", () => {
+    expect(bash(`ls ${repo}/src/*.ts | xargs grep -n needle`, loose)).toBe("deny");
+    expect(bash("xargs grep -n needle < list.txt")).toBe("deny");
+    expect(bash("find node_modules/pkg -name '*.js' | xargs grep -l exports")).toBe("allow");
+  });
+
+  it("scopes a cd inside ( ) to that subshell", () => {
+    expect(bash("(cd node_modules && ls); grep -rn needle .")).toBe("deny");
+    expect(bash("(cd node_modules && grep -rn exports pkg)")).toBe("allow");
+  });
+
+  it("skips the argument of every option that takes one", () => {
+    // `--exclude-dir node_modules` takes `node_modules`; the pattern is "out",
+    // and with no path grep searches the indexed cwd.
+    expect(bash("grep -rn --exclude-dir node_modules out")).toBe("deny");
+    expect(bash("rg --colors 'match:fg:red' exports node_modules/pkg")).toBe("allow");
+  });
+
+  it("judges a file under its on-disk name, whatever case it was typed in", () => {
+    expect(bash("rg -n needle src/A.TS")).toBe("deny");
+  });
+
+  it("judges the operands of a search that find runs with -exec", () => {
+    expect(bash("find node_modules -maxdepth 0 -exec grep -rn needle src \\;")).toBe("deny");
+    expect(bash("find node_modules/pkg -name '*.js' -exec grep -l exports {} +")).toBe("allow");
+  });
+
+  it("gates an unindexed tree that a symlink leads out of, into indexed code", () => {
+    const { repo: ws } = graphRepo();
+    mkdirSync(join(ws, "node_modules", "@ws"), { recursive: true });
+    symlinkSync(join(ws, "src"), join(ws, "node_modules", "@ws", "core"));
+    const wsBash = (command: string) => decide(ws, "Bash", { command });
+    expect(wsBash("grep -R needle node_modules/@ws")).toBe("deny");
+    expect(wsBash("grep -rn needle node_modules")).toBe("deny");
+    expect(wsBash("grep -rn exports node_modules/pkg")).toBe("allow");
+  });
+
+  it("gates an unindexed tree that holds an indexed checkout of its own", () => {
+    const { repo: host } = graphRepo();
+    // An agent worktree parked under a gitignored dir, indexed in its own right.
+    const nested = join(host, "out", "wt");
+    mkdirSync(join(nested, ".cortex"), { recursive: true });
+    writeFileSync(join(nested, ".cortex", "db"), "SQLite format 3\0");
+    expect(decide(host, "Bash", { command: "grep -rn needle out" })).toBe("deny");
+  });
+
+  it("gates a search that names an unindexed sibling AND indexed code", () => {
+    const sibling = unindexedRepo();
+    expect(bash(`rg needle ${sibling} src`)).toBe("deny");
+  });
+
+  it("reads scope from what the search names, not from anywhere in the command", () => {
+    // Pre-existing on 2.4.14: a redirect target or an unrelated .md counted as
+    // non-code scope and waved a code grep through.
+    expect(bash("grep -rn needle src > /tmp/x.txt")).toBe("deny");
+    expect(bash("cat README.md && grep -rn needle src")).toBe("deny");
+    expect(bash("rg needle --glob '*.md'")).toBe("allow");
+    expect(bash("grep -rn version package.json")).toBe("allow");
+  });
+
+  it("lets a hidden path through: search_code's ripgrep skips it even when indexed", () => {
+    // Pre-existing on 2.4.14: .githooks is in the graph, search_code cannot see
+    // it, and the gate denied the grep.
+    const { repo: h } = graphRepo();
+    mkdirSync(join(h, ".githooks"), { recursive: true });
+    writeFileSync(join(h, ".githooks", "pre-commit.sh"), "echo hi\n");
+    const s = new GraphStore(join(h, ".cortex", "db"));
+    s.createNode({ kind: "file", name: "__file__", qualified_name: "p.hook", file_path: ".githooks/pre-commit.sh" });
+    s.close();
+    expect(decide(h, "Bash", { command: "grep -n hi .githooks/pre-commit.sh" })).toBe("allow");
+  });
+
+  it("never mistakes a filter's argument for a search (`| grep -v grep`)", () => {
+    // Pre-existing on 2.4.14 (cortex T-1kpz).
+    expect(bash("ps -ax | grep -- '--plugin-dir' | grep -v grep")).toBe("allow");
+    expect(bash("rg needle src | grep -v test")).toBe("deny");
+  });
+
+  it.skipIf(!HAS_SQLITE3)("judges a path with an apostrophe in it", () => {
+    mkdirSync(join(repo, "it's"), { recursive: true });
+    writeFileSync(join(repo, "it's", "x.ts"), "x\n");
+    expect(bash(`grep -rn needle "it's"`)).toBe("allow");
+  });
+
+  it.skipIf(!HAS_SQLITE3)("an empty graph proves nothing: it gates", () => {
+    const empty = mkdtempSync(join(tmpdir(), "cortex-empty-graph-"));
+    gitInit(empty);
+    mkdirSync(join(empty, "vendor"), { recursive: true });
+    writeFileSync(join(empty, "vendor", "lib.ts"), "x\n");
+    mkdirSync(join(empty, ".cortex"), { recursive: true });
+    new GraphStore(join(empty, ".cortex", "db")).close();
+    expect(decide(empty, "Bash", { command: "rg needle vendor" })).toBe("deny");
+  });
+
+  it.skipIf(!HAS_SQLITE3)("never reads past a live WAL: a failed mode=ro read with WAL frames gates", () => {
+    // Checkpoint src/ into the main file, then add vendor/ in a WAL another
+    // connection holds open. A shim makes every mode=ro open fail, so only the
+    // immutable fallback is left, and that read cannot see the WAL.
+    const { repo: live } = graphRepo();
+    const store = new GraphStore(join(live, ".cortex", "db"));
+    try {
+      store.createNode({ kind: "file", name: "__file__", qualified_name: "p.vendor", file_path: "vendor/lib.ts" });
+      const shimDir = mkdtempSync(join(tmpdir(), "sqlite-shim-"));
+      const real = execFileSync("sh", ["-c", "command -v sqlite3"], { encoding: "utf-8" }).trim();
+      writeFileSync(
+        join(shimDir, "sqlite3"),
+        `#!/bin/sh\ncase "$*" in *immutable=1*) exec "${real}" "$@" ;; esac\nexit 1\n`,
+      );
+      chmodSync(join(shimDir, "sqlite3"), 0o755);
+      const out = execFileSync("bash", [HOOK], {
+        input: JSON.stringify({ tool_name: "Bash", cwd: live, tool_input: { command: "rg needle vendor" } }),
+        encoding: "utf-8",
+        env: { ...process.env, CORTEX_AUTO_INDEX: "0", PATH: `${shimDir}:${process.env.PATH}` },
+      }).trim();
+      expect(out === "" ? "allow" : JSON.parse(out).hookSpecificOutput.permissionDecision).toBe("deny");
+    } finally {
+      store.close();
     }
   });
 });
